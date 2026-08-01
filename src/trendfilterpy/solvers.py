@@ -1,59 +1,10 @@
-from dataclasses import dataclass
-from typing import Self
-
 import numpy as np
 import numpy.typing as npt
 import scipy.sparse as sp
 from numba import jit
 
 from trendfilterpy.losses import LossFunction
-
-
-def D1(n: int) -> sp.csc_matrix:
-    """Generate (n-1) x n first difference matrix.
-
-    Equation (5) in "Additive Models with Trend Filtering" Sadhanala, Tibshirani (2019)
-
-    Parameters
-    ----------
-    n : int
-        Dimension
-
-    Returns
-    -------
-    scipy.sparse.csc_matrix
-        Sparse difference matrix
-    """
-    ones = np.ones(n)
-    return sp.spdiags([-ones, ones], range(2), m=n - 1, n=n, format="csc")  # type: ignore
-
-
-def Dk(x: npt.NDArray, k: int) -> sp.csc_matrix:
-    """Recrusively generate kth order difference matrix.
-
-    Equation (6) in "Additive Models with Trend Filtering" Sadhanala, Tibshirani (2019)
-
-    Has dimension (n - k - 1) x n
-
-    Parameters
-    ----------
-    x : npt.NDArray
-        1-dimensional input data points assumed to be unique and in ascending order (x_1 < ... < x_n)
-    k : int
-        Difference matrix order. Must be >= 1
-
-    Returns
-    -------
-    scipy.sparse.csc_matrix
-        Sparse difference matrix
-    """
-    n = len(x)
-    D = sp.identity(n, format="csc")
-    for j in range(1, k + 1):
-        m = n - j + 1
-        w = (j - 1) / (x[j - 1 :] - x[: n - j + 1]) if j > 1 else np.ones(m)
-        D = D1(m) @ sp.diags(w) @ D
-    return D  # type: ignore
+from trendfilterpy.structs import Dk, FittedData, VariableData
 
 
 @jit
@@ -223,55 +174,6 @@ def admm(
     return beta  # type: ignore
 
 
-@dataclass
-class VariableData:
-    """Dataclass for data corresponding to a single input variable.
-
-    Attributes
-    ----------
-    x : npt.NDArray
-        1-dimensional input data array
-    w : npt.NDArray
-        1-dimensional weight array having matching shape to x
-    unique_vals : npt.NDArray
-        Array containing all unique values from x
-    counts : npt.NDArray
-        Array containing counts of how many times each unique value appears in x
-    inv_idxs : npt.NDArray
-        Array containing indices that will reconstruct x from the array of unique values
-    """
-
-    x: npt.NDArray
-    w: npt.NDArray
-    unique_vals: npt.NDArray
-    counts: npt.NDArray
-    inv_idxs: npt.NDArray
-
-    @classmethod
-    def from_vals(cls, x: npt.NDArray, w: npt.NDArray | None = None) -> Self:
-        """Construct class instance from array of input values and weights.
-
-        Parameters
-        ----------
-        x : npt.NDArray
-            1-dimensional input array
-        w : npt.NDArray
-            Array containing weights with shape that matches x
-
-        Returns
-        -------
-        VariableData
-            Instantiated VariableData object
-        """
-        unique_vals, inv_idxs, counts = np.unique(x, return_inverse=True, return_counts=True)
-        if w is None:
-            w = np.ones_like(x)
-
-        return cls(x=x, w=w, unique_vals=unique_vals, counts=counts, inv_idxs=inv_idxs)
-
-    # TODO: Add post init that verifies x is one dimensional and w matches shape
-
-
 def tf_smoother(z: npt.NDArray, var_data: VariableData, k: int, lam: float) -> np.ndarray:
     """Run 1-dimensional trend filtering fitting.
 
@@ -306,7 +208,7 @@ def gsam(
     max_iter: int = 200,
     tol: float = 1e-6,
     t0: float = 1.0,
-) -> tuple[float, np.ndarray]:
+) -> tuple[float, list[FittedData]]:
     r"""Run general fitting algorithm for additive trend filtering models with given likelihood.
 
     See "Generalized Sparse Additive Models" Haris, Simon, Shojaie (2019)
@@ -378,4 +280,5 @@ def gsam(
         if change < tol:
             break
 
-    return float(beta), F
+    fitted_data = [FittedData.from_vals(var_data=data, fitted_vals=F[:, j], k=k) for j, data in enumerate(var_data)]
+    return float(beta), fitted_data

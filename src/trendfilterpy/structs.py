@@ -1,0 +1,285 @@
+from dataclasses import dataclass
+from math import factorial
+from typing import Self
+
+import numpy as np
+import numpy.typing as npt
+import scipy.sparse as sp
+
+
+@dataclass
+class VariableData:
+    """Dataclass for data corresponding to a single input variable.
+
+    Attributes
+    ----------
+    x : npt.NDArray
+        1-dimensional input data array
+    w : npt.NDArray
+        1-dimensional weight array having matching shape to x
+    unique_vals : npt.NDArray
+        Array containing all unique values from x
+    unique_idxs : npt.NDArray
+        Array of indicies that pick out the unique values from x.
+        Has length equal to unique_vals
+    counts : npt.NDArray
+        Array containing counts of how many times each unique value appears in x
+        Has length equal to unique_vals
+    inv_idxs : npt.NDArray
+        Array containing indices that will reconstruct x from the array of unique values.
+        Has length equal to x.
+    """
+
+    x: npt.NDArray
+    w: npt.NDArray
+    unique_vals: npt.NDArray
+    unique_idxs: npt.NDArray
+    counts: npt.NDArray
+    inv_idxs: npt.NDArray
+
+    @classmethod
+    def from_vals(cls, x: npt.NDArray, w: npt.NDArray | None = None) -> Self:
+        """Construct class instance from array of input values and weights.
+
+        Parameters
+        ----------
+        x : npt.NDArray
+            1-dimensional input array
+        w : npt.NDArray
+            Array containing weights with shape that matches x
+
+        Returns
+        -------
+        VariableData
+            Instantiated VariableData object
+        """
+        unique_vals, unique_idxs, inv_idxs, counts = np.unique(
+            x, return_index=True, return_inverse=True, return_counts=True
+        )
+        if w is None:
+            w = np.ones_like(x)
+
+        return cls(x=x, w=w, unique_vals=unique_vals, unique_idxs=unique_idxs, counts=counts, inv_idxs=inv_idxs)
+
+    # TODO: Add post init that verifies x is one dimensional and w matches shape
+
+
+def D1(n: int) -> sp.csc_matrix:
+    """Generate (n-1) x n first difference matrix.
+
+    Equation (5) in "Additive Models with Trend Filtering" Sadhanala, Tibshirani (2019)
+
+    Parameters
+    ----------
+    n : int
+        Dimension
+
+    Returns
+    -------
+    scipy.sparse.csc_matrix
+        Sparse difference matrix
+    """
+    ones = np.ones(n)
+    return sp.spdiags([-ones, ones], range(2), m=n - 1, n=n, format="csc")  # type: ignore
+
+
+def Dk(x: npt.NDArray, k: int) -> sp.csc_matrix:
+    """Recrusively generate kth order difference matrix.
+
+    Equation (6) in "Additive Models with Trend Filtering" Sadhanala, Tibshirani (2019)
+
+    Has dimension (n - k - 1) x n
+
+    Parameters
+    ----------
+    x : npt.NDArray
+        1-dimensional input data points assumed to be unique and in ascending order (x_1 < ... < x_n)
+    k : int
+        Difference matrix order. Must be >= 1
+
+    Returns
+    -------
+    scipy.sparse.csc_matrix
+        Sparse difference matrix
+    """
+    n = len(x)
+    D = sp.identity(n, format="csc")
+    for j in range(1, k + 1):
+        m = n - j + 1
+        w = (j - 1) / (x[j - 1 :] - x[: n - j + 1]) if j > 1 else np.ones(m)
+        D = D1(m) @ sp.diags(w) @ D
+    return D  # type: ignore
+
+
+def compute_falling_factorial_coefficients(var_data: VariableData, fitted_vals: npt.NDArray, k: int) -> npt.NDArray:
+    """Compute the falling factorial basis coefficients for a fitted component.
+
+    See equations (14) and (15) in "Additive Models with Trend Filtering" Sadhanala, Tibshirani (2019).
+    The first k + 1 entries are the polynomial coefficients a_j and the remaining entries are the
+    knot-producing coefficients b_j, which are zero wherever the fit has no knot.
+
+    Parameters
+    ----------
+    var_data : VariableData
+        Data for the input variable the component was fit against
+    fitted_vals : npt.NDArray
+        1-dimensional array of fitted component values with matching shape to var_data.x
+    k : int
+        Order of the trend filter
+
+    Returns
+    -------
+    npt.NDArray
+        1-dimensional array of coefficients of length len(var_data.unique_vals), holding the
+        k + 1 polynomial coefficients followed by the knot-producing coefficients
+    """
+    # Equation (14): Compute polynomial coefficients a_j (size: k + 1)
+    a_j = np.zeros(k + 1)
+    a_j[0] = fitted_vals[var_data.unique_idxs][0]  #
+    # # Equation (15): Compute knot-producing coefficients b_j (size: n - k - 1)
+    D_k1 = Dk(var_data.unique_vals, k + 1)
+    b_j = (1.0 / factorial(k)) * (D_k1 @ fitted_vals[var_data.unique_idxs])
+
+    for l in range(2, k + 2):
+        D_l_minus_1 = Dk(var_data.unique_vals, l - 1)
+        D_theta = D_l_minus_1 @ fitted_vals[var_data.unique_idxs]
+
+        # We only need the first element of the diagonal matrix. This is the weight from the recursive
+        # definition of D^(x, l): (l - 1) / (x_{i + l - 1} - x_i), evaluated at the first row.
+        first_diag_val = (l - 1) / (var_data.unique_vals[l - 1] - var_data.unique_vals[0])
+
+        # Eq (14): (a_j)_l = (1 / (l - 1)!) * [diag(...) * D * theta]_1
+        a_j[l - 1] = (1.0 / factorial(l - 1)) * first_diag_val * D_theta[0]
+
+    # Combine a_j and b_j into a single array of size n
+    return np.concatenate([a_j, b_j])
+
+
+def evaluate_falling_factorial(x: npt.NDArray | float, knots: npt.NDArray, k: int, l: npt.NDArray | int) -> npt.NDArray:
+    """Evaluate the l-th falling factorial basis function at each point of x.
+
+    Equation (8) in "Additive Models with Trend Filtering" Sadhanala, Tibshirani (2019)
+
+    Note: 'l' here is 1-indexed (runs from 1 to n) to map the paper's math.
+
+    Parameters
+    ----------
+    x : npt.NDArray | float
+        Points to evaluate at. A scalar is treated as a length 1 array.
+    knots : npt.NDArray
+        1-dimensional array of training points assumed to be unique and in ascending order,
+        which supply the knots of the basis
+    k : int
+        Order of the trend filter
+    l : npt.NDArray | int
+        1-indexed basis function index, or array of such indices, each running from 1 to
+        len(knots)
+
+    Returns
+    -------
+    npt.NDArray
+        For scalar l, a 1-dimensional array of length len(x) holding h_l evaluated at every
+        point of x. For array l, a basis matrix of shape (len(x), len(l)) whose column q holds
+        h_{l_q} evaluated at every point of x.
+    """
+    x = np.atleast_1d(np.asarray(x, dtype=float))
+    l_arr = np.atleast_1d(np.asarray(l))
+
+    H = np.empty((x.size, l_arr.size))
+    is_poly = l_arr <= k + 1
+
+    # Polynomial terms (l <= k + 1)
+    # prod over m = 1 to l - 1 of (x - knots[m - 1]), empty product is 1. Over l these are the
+    # running products of the first k knot differences, so one cumprod holds every column
+    if is_poly.any():
+        h_poly = np.empty((x.size, k + 1))
+        h_poly[:, 0] = 1.0
+        if k > 0:
+            np.cumprod(x[:, None] - knots[None, :k], axis=1, out=h_poly[:, 1:])
+        H[:, is_poly] = h_poly[:, l_arr[is_poly] - 1]
+
+    # Knot-producing terms (i = l - k - 1)
+    # Over l these are sliding products of width k, built one knot offset at a time so the loop
+    # runs k times rather than once per l
+    if not is_poly.all():
+        i = l_arr[~is_poly] - k - 1
+        h_knot = np.ones((x.size, i.size))
+        # prod over m = 1 to k of (x - knots[i + m - 1])
+        for m in range(k):
+            h_knot *= x[:, None] - knots[None, i + m]
+        # Indicator 1{x > X_j^{(i+k)}}
+        h_knot *= x[:, None] > knots[None, i + k - 1]
+        H[:, ~is_poly] = h_knot
+
+    return H[:, 0] if np.ndim(l) == 0 else H
+
+
+@dataclass
+class FittedData:
+    """Dataclass for the fitted component corresponding to a single input variable.
+
+    Attributes
+    ----------
+    k : int
+        Order of the trend filter
+    var_data : VariableData
+        Data for the input variable the component was fit against
+    fitted_vals : npt.NDArray
+        1-dimensional array of fitted component values with matching shape to var_data.x
+    alphas : npt.NDArray
+        Falling factorial basis coefficients for the fitted component.
+        Has length equal to var_data.unique_vals
+    """
+
+    k: int
+    var_data: VariableData
+    fitted_vals: npt.NDArray
+    alphas: npt.NDArray
+
+    @classmethod
+    def from_vals(cls, k: int, var_data: VariableData, fitted_vals: npt.NDArray) -> Self:
+        """Construct class instance from fitted component values, computing their basis coefficients.
+
+        Parameters
+        ----------
+        k : int
+            Order of the trend filter (1 is linear, 2 quadratic, etc). Must be >= 1.
+        var_data : VariableData
+            Data for the input variable the component was fit against
+        fitted_vals : npt.NDArray
+            1-dimensional array of fitted component values with matching shape to var_data.x
+
+        Returns
+        -------
+        FittedData
+            Instantiated FittedData object
+        """
+        return cls(
+            k=k,
+            var_data=var_data,
+            fitted_vals=fitted_vals,
+            alphas=compute_falling_factorial_coefficients(var_data=var_data, fitted_vals=fitted_vals, k=k),
+        )
+
+    def predict(self, x: npt.NDArray) -> npt.NDArray:
+        """Evaluate the fitted component at each point of x.
+
+        See Appendix A.1 in "Additive Models with Trend Filtering" Sadhanala, Tibshirani (2019)
+
+        Parameters
+        ----------
+        x : npt.NDArray
+            1-dimensional array of points to evaluate at
+
+        Returns
+        -------
+        npt.NDArray
+            Array of predictions with matching shape to x
+        """
+        # Only evaluate terms whose alpha is nonzero, this removes operations when regularization is high
+        # and there are limited knot points
+        l = np.flatnonzero(self.alphas) + 1  # 1-indexed to match the paper's math
+
+        # Eq (13): the dot product of thecoefficients with the basis matrix whose columns are the h_l
+        H = evaluate_falling_factorial(x, self.var_data.unique_vals, self.k, l)
+        return H @ self.alphas[l - 1]
