@@ -142,7 +142,7 @@ def admm(
     rho = lam * ((x[-1] - x[0]) / n) ** k  # Equation (19)
     # factor (W + rho * D^T D) once for repeated solving below
     W = sp.identity(n, format="csc") if w is None else sp.diags(w)
-    M = W + rho * (D.T @ D)
+    M = (W + rho * (D.T @ D)).tocsc()
     solve = sp.linalg.factorized(M)  # type: ignore
 
     Wy = y if w is None else w * y
