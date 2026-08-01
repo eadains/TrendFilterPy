@@ -5,6 +5,9 @@ import numpy.typing as npt
 
 
 class LossFunction(ABC):
+    #: Whether the likelihood is only defined for strictly positive outcome values
+    requires_positive_y: bool = False
+
     @abstractmethod
     def mu(self, theta: npt.NDArray) -> npt.NDArray:
         pass
@@ -20,6 +23,8 @@ class LossFunction(ABC):
 
 class GammaLogLink(LossFunction):
     """Gamma family, log link.  Requires y > 0.  nu = shape (constant scale on loss)."""
+
+    requires_positive_y = True
 
     def __init__(self, nu=1.0):
         self.nu = nu
