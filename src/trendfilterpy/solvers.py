@@ -208,7 +208,7 @@ def gsam(
     max_iter: int = 200,
     tol: float = 1e-6,
     t0: float = 1.0,
-) -> tuple[float, list[FittedData]]:
+) -> tuple[float, list[FittedData], int, bool]:
     r"""Run general fitting algorithm for additive trend filtering models with given likelihood.
 
     See "Generalized Sparse Additive Models" Haris, Simon, Shojaie (2019)
@@ -236,16 +236,22 @@ def gsam(
     -------
     beta : float
         Fitted intercept term
-    F : np.ndarray
-        Fitted component values with each column corresponding to the variable data inputs
+    fitted_data : list[FittedData]
+        Fitted component for each of the variable data inputs
+    n_iter : int
+        Number of iterations that were run
+    converged : bool
+        Whether the iterations stopped because the convergence tolerance was met
     """
     n = len(var_data[0].x)
     p = len(var_data)
 
     F = np.zeros((n, p))
     beta = 0.0
+    n_iter = max_iter
+    converged = False
 
-    for _ in range(max_iter):
+    for i in range(max_iter):
         # Step (3)
         theta = beta + F.sum(axis=1)
         r = loss.grad(y, theta)
@@ -278,7 +284,8 @@ def gsam(
         change = np.sqrt(np.mean((F_new - F) ** 2) + (beta_new - beta) ** 2)
         F, beta = F_new, beta_new
         if change < tol:
+            n_iter, converged = i + 1, True
             break
 
     fitted_data = [FittedData.from_vals(var_data=data, fitted_vals=F[:, j], k=k) for j, data in enumerate(var_data)]
-    return float(beta), fitted_data
+    return float(beta), fitted_data, n_iter, converged
