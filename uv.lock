@@ -934,6 +934,7 @@ dependencies = [
 
 [package.optional-dependencies]
 tests = [
+    { name = "pandas" },
     { name = "polars" },
     { name = "pytest" },
     { name = "statsmodels" },
@@ -950,6 +951,7 @@ dev = [
 requires-dist = [
     { name = "numba", specifier = ">=0.66.0" },
     { name = "numpy", specifier = ">=2.0" },
+    { name = "pandas", marker = "extra == 'tests'", specifier = ">=2.0" },
     { name = "polars", marker = "extra == 'tests'", specifier = ">=1.18.0" },
     { name = "pytest", marker = "extra == 'tests'", specifier = ">=8.3.4" },
     { name = "scikit-learn", specifier = ">=1.6.0" },
