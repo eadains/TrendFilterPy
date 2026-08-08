@@ -8,10 +8,11 @@ from trendfilterpy.structs import Dk, FittedData, VariableData
 
 
 @jit
-def fused_lasso(z: npt.NDArray, t: float) -> np.ndarray:
+def fused_lasso(z: npt.NDArray, t: float, w: npt.NDArray | None = None) -> np.ndarray:
     r"""Solve 1-dimensional fused lasso problem.
 
-    Solves :math:`\min_\beta \frac{1}{2} \lVert z - \beta \rVert^2 + t \lVert D^{(1)} \beta \rVert_1`
+    Solves :math:`\min_\beta \frac{1}{2} \lVert z - \beta \rVert_W^2 + t \lVert D^{(1)} \beta \rVert_1`
+    where :math:`\lVert v \rVert_W^2 = \sum_i w_i v_i^2`
 
     See "A Dynamic Programming Algorithm for the Fused Lasso and L0-Segmentation" Johnson (2013)
 
@@ -21,6 +22,8 @@ def fused_lasso(z: npt.NDArray, t: float) -> np.ndarray:
         Input data points assumed to be unique and in ascending order (z_1 < ... < z_n)
     t : float
         Regularization parameter. Must be > 0 or solution is trivial.
+    w : npt.NDArray | None
+        Optional observation weights with matching shape to z. Must be > 0.
 
     Returns
     -------
@@ -28,6 +31,9 @@ def fused_lasso(z: npt.NDArray, t: float) -> np.ndarray:
         Fitted values
     """
     m = len(z)
+    # Weights only enter through the slope each data point contributes to a message derivative,
+    # so an unweighted solve is the all ones case
+    wz = np.ones(m) if w is None else w
 
     beta = np.empty(m)
     xs = np.empty(2 * m)  # breakpoints (deque, grows both ways)
@@ -37,12 +43,12 @@ def fused_lasso(z: npt.NDArray, t: float) -> np.ndarray:
     tp = np.empty(m - 1)  # positive back-pointers  t^+_k
 
     # --- first message, done by hand ---
-    tm[0], tp[0] = z[0] - t, z[0] + t
+    tm[0], tp[0] = z[0] - t / wz[0], z[0] + t / wz[0]
     l, r = m - 1, m  # deque bounds
-    xs[l], a[l], b[l] = tm[0], 1.0, -z[0] + t
-    xs[r], a[r], b[r] = tp[0], -1.0, z[0] + t
-    a_first, b_first = 1.0, -t - z[1]  # leading piece of next derivative
-    a_last, b_last = -1.0, -t + z[1]  # trailing piece
+    xs[l], a[l], b[l] = tm[0], wz[0], -wz[0] * z[0] + t
+    xs[r], a[r], b[r] = tp[0], -wz[0], wz[0] * z[0] + t
+    a_first, b_first = wz[1], -t - wz[1] * z[1]  # leading piece of next derivative
+    a_last, b_last = -wz[1], -t + wz[1] * z[1]  # trailing piece
 
     # --- messages k = 1 ... m-2 ---
     for k in range(1, m - 1):
@@ -71,8 +77,8 @@ def fused_lasso(z: npt.NDArray, t: float) -> np.ndarray:
         # collapse the clipped tails into the two new end pieces
         a[l], b[l] = alo, blo + t
         a[r], b[r] = ahi, bhi + t
-        a_first, b_first = 1.0, -t - z[k + 1]
-        a_last, b_last = -1.0, -t + z[k + 1]
+        a_first, b_first = wz[k + 1], -t - wz[k + 1] * z[k + 1]
+        a_last, b_last = -wz[k + 1], -t + wz[k + 1] * z[k + 1]
 
     # --- last coordinate: root of the final derivative ---
     alo, blo = a_first, b_first
@@ -184,7 +190,7 @@ def tf_smoother(z: npt.NDArray, var_data: VariableData, k: int, lam: float) -> n
     var_data : VariableData
         Input data
     k : int
-        Trend filter order
+        Trend filter order. Must be >= 0.
     lam : float
         Regularization parameter
 
@@ -195,7 +201,12 @@ def tf_smoother(z: npt.NDArray, var_data: VariableData, k: int, lam: float) -> n
     """
     # Mean of observed value for each unique value of x
     z_bar = np.bincount(var_data.inv_idxs, weights=z) / var_data.counts
-    g = admm(var_data.unique_vals, z_bar, k=k, lam=lam, w=var_data.counts)
+    if k == 0:
+        # Order 0 is the fused lasso itself, so the ADMM splitting has nothing to solve for and the
+        # DP gives the exact solution directly
+        g = fused_lasso(z_bar, lam, var_data.counts.astype(np.float64))
+    else:
+        g = admm(var_data.unique_vals, z_bar, k=k, lam=lam, w=var_data.counts)
     return g[var_data.inv_idxs]
 
 

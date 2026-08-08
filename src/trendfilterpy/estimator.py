@@ -77,7 +77,7 @@ class TrendFilterRegressor(RegressorMixin, BaseEstimator):
     """
 
     _parameter_constraints: dict = {
-        "k": [Interval(Integral, 1, None, closed="left")],
+        "k": [Interval(Integral, 0, None, closed="left")],
         # lam = 0 makes the ADMM penalty parameter zero, which the fused lasso solve cannot handle
         "lam": [Interval(Real, 0, None, closed="neither")],
         "loss": [StrOptions(set(LOSSES))],
