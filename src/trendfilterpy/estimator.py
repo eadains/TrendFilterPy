@@ -15,14 +15,29 @@ from sklearn.utils._param_validation import Interval, StrOptions
 from sklearn.utils.parallel import Parallel, delayed
 from sklearn.utils.validation import _check_sample_weight, check_is_fitted, validate_data
 
-from trendfilterpy.losses import GammaLogLink, LossFunction
+from trendfilterpy.losses import (
+    BinomialLogitLink,
+    GammaLogLink,
+    GaussianIdentityLink,
+    LossFunction,
+    NegativeBinomialLogLink,
+    PoissonLogLink,
+    TweedieLogLink,
+)
 from trendfilterpy.solvers import compute_lam_max, gsam, gsam_path
 from trendfilterpy.structs import Dk, FittedData, VariableData
 
-LossName = Literal["gamma"]
+LossName = Literal["gaussian", "poisson", "binomial", "gamma", "negative_binomial", "tweedie"]
 SelectionRule = Literal["min", "1se"]
 
-LOSSES: dict[str, type[LossFunction]] = {"gamma": GammaLogLink}
+LOSSES: dict[str, type[LossFunction]] = {
+    "gaussian": GaussianIdentityLink,
+    "poisson": PoissonLogLink,
+    "binomial": BinomialLogitLink,
+    "gamma": GammaLogLink,
+    "negative_binomial": NegativeBinomialLogLink,
+    "tweedie": TweedieLogLink,
+}
 
 
 @dataclass(frozen=True)
@@ -150,7 +165,7 @@ class _BaseTrendFilterRegressor(RegressorMixin, BaseEstimator):
     """Shared prediction, tagging, and validation logic for trend filtering regressors."""
 
     k: int
-    loss: LossName
+    loss: LossName | LossFunction
     intercept_: float
     components_: list[FittedData]
     loss_: LossFunction
@@ -169,18 +184,20 @@ class _BaseTrendFilterRegressor(RegressorMixin, BaseEstimator):
         tags = super().__sklearn_tags__()
         # Tags are read on unfitted instances and before parameter validation, so an unrecognized
         # loss name must not raise here. Invalid values are rejected by fit instead.
-        loss_cls = LOSSES.get(self.loss) if isinstance(self.loss, str) else None
-        tags.target_tags.positive_only = loss_cls is not None and loss_cls.requires_positive_y
+        if isinstance(self.loss, LossFunction):
+            tags.target_tags.positive_only = self.loss.requires_positive_y or self.loss.requires_non_negative_y
+        elif isinstance(self.loss, str) and self.loss in LOSSES:
+            loss_cls = LOSSES[self.loss]
+            tags.target_tags.positive_only = loss_cls.requires_positive_y or loss_cls.requires_non_negative_y
+        else:
+            tags.target_tags.positive_only = False
         tags.input_tags.sparse = False
         return tags
 
     def _resolve_loss(self, y: npt.NDArray) -> LossFunction:
         """Instantiate the configured loss and validate target domain constraints."""
-        loss = LOSSES[self.loss]()
-        if loss.requires_positive_y and np.any(y <= 0):
-            raise ValueError(
-                f"The {self.loss} loss requires strictly positive y, but y ranges from {np.min(y)} to {np.max(y)}."
-            )
+        loss = self.loss if isinstance(self.loss, LossFunction) else LOSSES[self.loss]()
+        loss.validate_y(y)
         return loss
 
     def predict_components(self, X: npt.ArrayLike) -> npt.NDArray:
@@ -318,9 +335,10 @@ class TrendFilterRegressor(_BaseTrendFilterRegressor):
         piecewise quadratic, etc. Must be >= 0.
     lam : float, default=0.1
         Regularization parameter. Must be > 0.
-    loss : {"gamma"}, default="gamma"
-        Likelihood under which the model is fit. "gamma" is the gamma family with a log link and
-        requires strictly positive ``y``.
+    loss : {"gaussian", "poisson", "binomial", "gamma", "negative_binomial", "tweedie"} or LossFunction, default="gamma"
+        Likelihood under which the model is fit. May be a registered family name or a
+        :class:`~trendfilterpy.losses.LossFunction` instance (e.g., ``TweedieLogLink(power=1.3)``
+        or ``NegativeBinomialLogLink(alpha=0.5)``).
     max_iter : int, default=200
         Maximum number of block proximal gradient iterations.
     tol : float, default=1e-6
@@ -359,7 +377,7 @@ class TrendFilterRegressor(_BaseTrendFilterRegressor):
         "k": [Interval(Integral, 0, None, closed="left")],
         # lam = 0 makes the ADMM penalty parameter zero, which the fused lasso solve cannot handle
         "lam": [Interval(Real, 0, None, closed="neither")],
-        "loss": [StrOptions(set(LOSSES))],
+        "loss": [StrOptions(set(LOSSES)), LossFunction],
         "max_iter": [Interval(Integral, 1, None, closed="left")],
         "tol": [Interval(Real, 0, None, closed="neither")],
         "t0": [Interval(Real, 0, None, closed="neither")],
@@ -369,7 +387,7 @@ class TrendFilterRegressor(_BaseTrendFilterRegressor):
         self,
         k: int = 1,
         lam: float = 0.1,
-        loss: LossName = "gamma",
+        loss: LossName | LossFunction = "gamma",
         max_iter: int = 200,
         tol: float = 1e-6,
         t0: float = 1.0,
@@ -435,7 +453,7 @@ def _fit_and_score_fold(
     use_sample_weight: bool,
     k: int,
     lams_grid: npt.NDArray,
-    loss_name: LossName,
+    loss_name: LossName | LossFunction,
     loss: LossFunction,
     scorer: Callable | None,
     max_iter: int,
@@ -513,9 +531,10 @@ class TrendFilterRegressorCV(_BaseTrendFilterRegressor):
     eps : float, default=1e-3
         Ratio ``lam_min / lam_max`` for the auto-generated grid when ``lams`` is ``None``.
         Must be in ``(0, 1)``.
-    loss : {"gamma"}, default="gamma"
-        Likelihood under which the model is fit. "gamma" is the gamma family with a log link and
-        requires strictly positive ``y``.
+    loss : {"gaussian", "poisson", "binomial", "gamma", "negative_binomial", "tweedie"} or LossFunction, default="gamma"
+        Likelihood under which the model is fit. May be a registered family name or a
+        :class:`~trendfilterpy.losses.LossFunction` instance (e.g., ``TweedieLogLink(power=1.3)``
+        or ``NegativeBinomialLogLink(alpha=0.5)``).
     cv : int, cross-validation generator, iterable, or None, default=None
         Determines the cross-validation splitting strategy. ``None`` uses 5-fold cross-validation.
     scoring : str, callable, or None, default=None
@@ -566,7 +585,7 @@ class TrendFilterRegressorCV(_BaseTrendFilterRegressor):
         "lams": [None, "array-like"],
         "n_lams": [Interval(Integral, 1, None, closed="left")],
         "eps": [Interval(Real, 0, 1, closed="neither")],
-        "loss": [StrOptions(set(LOSSES))],
+        "loss": [StrOptions(set(LOSSES)), LossFunction],
         "cv": ["cv_object"],
         "scoring": [None, str, callable],
         "selection_rule": [StrOptions({"min", "1se"})],
@@ -582,7 +601,7 @@ class TrendFilterRegressorCV(_BaseTrendFilterRegressor):
         lams: npt.ArrayLike | None = None,
         n_lams: int = 20,
         eps: float = 1e-3,
-        loss: LossName = "gamma",
+        loss: LossName | LossFunction = "gamma",
         cv: int | BaseCrossValidator | Iterable | None = None,
         scoring: str | Callable | None = None,
         selection_rule: SelectionRule = "min",

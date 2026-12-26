@@ -182,7 +182,7 @@ def test_rejects_invalid_params() -> None:
     with pytest.raises(ValueError, match="lam"):
         TrendFilterRegressor(lam=0.0).fit(X, y)
     with pytest.raises(ValueError, match="loss"):
-        TrendFilterRegressor(loss="poisson").fit(X, y)  # type: ignore
+        TrendFilterRegressor(loss="invalid").fit(X, y)  # type: ignore
 
 
 def test_tags_tolerate_unhashable_loss() -> None:
