@@ -4,12 +4,13 @@ import numpy as np
 import pytest
 from sklearn.base import BaseEstimator
 from sklearn.exceptions import NotFittedError
-from sklearn.model_selection import GridSearchCV
+from sklearn.model_selection import GridSearchCV, KFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
-from trendfilterpy import TrendFilterRegressor
+from trendfilterpy import GammaLogLink, TrendFilterRegressor, TrendFilterRegressorCV, VariableData
+from trendfilterpy.solvers import ADMMWorkspace, admm, compute_lam_max, gsam, gsam_path
 
 
 def make_gamma_data(n: int = 400, seed: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -43,7 +44,7 @@ def make_gamma_data(n: int = 400, seed: int = 0) -> tuple[np.ndarray, np.ndarray
     return X, y, mu
 
 
-@parametrize_with_checks([TrendFilterRegressor(max_iter=20)])
+@parametrize_with_checks([TrendFilterRegressor(max_iter=20), TrendFilterRegressorCV(max_iter=20, n_lams=3, cv=3)])
 def test_sklearn_compatible_estimator(estimator: BaseEstimator, check: Callable) -> None:
     """Run scikit-learn's estimator compliance suite."""
     check(estimator)
@@ -171,3 +172,134 @@ def test_predict_before_fit_raises() -> None:
     for method in (model.predict, model.predict_linear, model.predict_components):
         with pytest.raises(NotFittedError):
             method(X)
+
+
+@pytest.mark.parametrize("k", [1, 2, 3])
+def test_admm_workspace_matches_uncached(k: int) -> None:
+    """Precomputed ADMMWorkspace reproduces the uncached ADMM solution identically."""
+    rng = np.random.default_rng(11 + k)
+    x = np.sort(rng.uniform(-2, 2, size=40))
+    y = np.sin(x) + rng.normal(0, 0.1, size=40)
+    w = rng.integers(1, 5, size=40).astype(np.float64)
+
+    ws = ADMMWorkspace.from_data(x, k=k, w=w)
+    uncached = admm(x, y, k=k, lam=0.05, w=w)
+    cached = admm(x, y, k=k, lam=0.05, w=w, workspace=ws)
+    np.testing.assert_allclose(cached, uncached, atol=1e-12)
+
+
+def test_gsam_path_warm_start_equivalence_and_speedup() -> None:
+    """Warm-started gsam_path matches cold gsam solutions while using fewer total iterations."""
+    X, y, _ = make_gamma_data(n=200, seed=12)
+    loss = GammaLogLink()
+    var_data = [VariableData.from_vals(X[:, j]) for j in range(X.shape[1])]
+    lams = np.geomspace(1.0, 0.01, 6)
+
+    warm_results = gsam_path(var_data, y, k=1, lams=lams, loss=loss, max_iter=200, tol=1e-6)
+    cold_results = [gsam(var_data, y, k=1, lam=float(lam), loss=loss, max_iter=200, tol=1e-6) for lam in lams]
+
+    warm_iters = sum(r[2] for r in warm_results)
+    cold_iters = sum(r[2] for r in cold_results)
+    assert warm_iters < cold_iters
+
+    for (beta_w, comps_w, _, _), (beta_c, comps_c, _, _) in zip(warm_results, cold_results, strict=True):
+        eta_w = beta_w + sum(c.fitted_vals for c in comps_w)
+        eta_c = beta_c + sum(c.fitted_vals for c in comps_c)
+        np.testing.assert_allclose(eta_w, eta_c, rtol=1e-3, atol=1e-3)
+
+
+def test_compute_lam_max_zeros_all_components() -> None:
+    """compute_lam_max gives an intercept-only fit and handles constant targets safely."""
+    X, y, _ = make_gamma_data(n=200, seed=13)
+    loss = GammaLogLink()
+    var_data = [VariableData.from_vals(X[:, j]) for j in range(X.shape[1])]
+
+    lam_max = compute_lam_max(var_data, y, loss)
+    assert lam_max > 0
+    model = TrendFilterRegressor(k=1, lam=lam_max).fit(X, y)
+    np.testing.assert_allclose(model.predict_components(X), 0.0, atol=1e-10)
+
+    # Constant target yields zero null gradient; fallback must remain strictly positive
+    lam_const = compute_lam_max(var_data, np.ones_like(y), loss)
+    assert lam_const == 1.0
+
+
+def test_cv_recovers_additive_components() -> None:
+    """TrendFilterRegressorCV selects a good lambda and recovers the additive signal."""
+    X, y, mu = make_gamma_data(n=300, seed=14)
+    cv_model = TrendFilterRegressorCV(k=1, n_lams=8, cv=3).fit(X, y)
+
+    assert cv_model.lams_.shape == (8,)
+    assert np.all(np.diff(cv_model.lams_) < 0)
+    assert cv_model.cv_scores_.shape == (3, 8)
+    assert cv_model.lam_ in cv_model.lams_
+
+    preds = cv_model.predict(X)
+    assert preds.shape == y.shape
+    assert np.all(preds > 0)
+    assert 1 - np.var(preds - mu) / np.var(mu) > 0.8
+
+
+def test_cv_explicit_unsorted_lams_and_1se_rule() -> None:
+    """Explicit lams are sorted descending and the 1se rule picks a lambda >= the min rule."""
+    X, y, _ = make_gamma_data(n=200, seed=15)
+    lams = [0.005, 0.5, 0.02, 0.1]
+    kf = KFold(n_splits=3, shuffle=True, random_state=0)
+
+    model_min = TrendFilterRegressorCV(k=1, lams=lams, cv=kf, selection_rule="min").fit(X, y)
+    model_1se = TrendFilterRegressorCV(k=1, lams=lams, cv=kf, selection_rule="1se").fit(X, y)
+
+    np.testing.assert_allclose(model_min.lams_, [0.5, 0.1, 0.02, 0.005])
+    assert model_1se.lam_ >= model_min.lam_
+
+
+def test_cv_custom_scoring_parallel_and_pipeline() -> None:
+    """TrendFilterRegressorCV supports custom scoring, parallel folds, k=0, and Pipelines."""
+    X, y, _ = make_gamma_data(n=150, seed=16)
+    pipe = make_pipeline(
+        StandardScaler(),
+        TrendFilterRegressorCV(k=0, lams=[0.5, 0.05], cv=3, scoring="neg_mean_squared_error", n_jobs=2, max_iter=30),
+    )
+    pipe.fit(X, y)
+    preds = pipe.predict(X)
+    assert preds.shape == y.shape
+    assert np.all(np.isfinite(preds))
+
+
+def test_cv_rejects_invalid_lams_and_fold_uniqueness() -> None:
+    """Invalid lams grids and folds with too few distinct feature values raise ValueError."""
+    X, y, _ = make_gamma_data(n=90, seed=17)
+
+    with pytest.raises(ValueError, match="non-empty 1D"):
+        TrendFilterRegressorCV(lams=[]).fit(X, y)
+    with pytest.raises(ValueError, match="strictly positive"):
+        TrendFilterRegressorCV(lams=[0.1, 0.0]).fit(X, y)
+    with pytest.raises(ValueError, match="non-empty 1D"):
+        TrendFilterRegressorCV(lams=[[0.1, 0.2]]).fit(X, y)
+
+    # Feature 0 has 3 unique values overall (valid for k=1), but fold 0's training split sees only 2
+    X_sparse = X.copy()
+    X_sparse[:, 0] = 0.0
+    X_sparse[:30, 0] = 1.0
+    X_sparse[30:60, 0] = 2.0
+    # With 3-fold sequential KFold, fold 0 validates on [0:30] (all 1.0) so its train split has only {0.0, 2.0}
+    with pytest.raises(ValueError, match="in CV fold 0"):
+        TrendFilterRegressorCV(k=1, lams=[0.1], cv=3).fit(X_sparse, y)
+
+
+def test_cv_loss_curve() -> None:
+    """cv_loss_curve returns ascending lams, negated CV losses, standard errors, and selected lambdas."""
+    with pytest.raises(NotFittedError):
+        TrendFilterRegressorCV().cv_loss_curve()
+
+    X, y, _ = make_gamma_data(n=150, seed=18)
+    model = TrendFilterRegressorCV(k=1, lams=[0.5, 0.1, 0.02, 0.005], cv=3, selection_rule="1se").fit(X, y)
+    curve = model.cv_loss_curve()
+
+    np.testing.assert_allclose(curve.lams, [0.005, 0.02, 0.1, 0.5])
+    assert curve.fold_losses.shape == (3, 4)
+    np.testing.assert_allclose(curve.fold_losses, -model.cv_scores_[:, ::-1])
+    np.testing.assert_allclose(curve.mean_loss, curve.fold_losses.mean(axis=0))
+    np.testing.assert_allclose(curve.std_error, curve.fold_losses.std(axis=0, ddof=1) / np.sqrt(3))
+    assert curve.lam_1se >= curve.lam_min
+    assert curve.lam_selected == model.lam_ == curve.lam_1se
