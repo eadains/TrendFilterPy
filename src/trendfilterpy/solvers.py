@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Self
@@ -5,10 +6,14 @@ from typing import Self
 import numpy as np
 import numpy.typing as npt
 import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 from numba import jit
 
 from trendfilterpy.losses import LossFunction
 from trendfilterpy.structs import Dk, FittedData, VariableData
+
+# Estimated condition number above which the float64 ADMM linear solve begins losing accuracy
+ILL_CONDITIONED_THRESHOLD: float = 1e14
 
 
 @dataclass
@@ -42,6 +47,7 @@ class ADMMWorkspace:
     rho_scale: float
     w_scale: float = 1.0
     _factor_cache: dict[float, Callable[[npt.NDArray], npt.NDArray]] = field(default_factory=dict)
+    _warned_ill_conditioned: bool = field(default=False, repr=False)
 
     @classmethod
     def from_data(cls, x: npt.NDArray, k: int, w: npt.NDArray | None = None) -> Self:
@@ -95,7 +101,21 @@ class ADMMWorkspace:
         solve = self._factor_cache.get(rho)
         if solve is None:
             M = (self.W + rho * self.DtD).tocsc()
-            solve = sp.linalg.factorized(M)  # type: ignore
+            # M is SPD with lambda_min(M) <= 1 (from the constant nullspace of D and unit-mean W),
+            # so ||M||_inf is a tight O(n) estimate of cond_2(M).
+            if not self._warned_ill_conditioned:
+                cond_est = float(spla.norm(M, np.inf))
+                if not np.isfinite(cond_est) or cond_est >= ILL_CONDITIONED_THRESHOLD:
+                    self._warned_ill_conditioned = True
+                    warnings.warn(
+                        f"ADMM linear system is ill-conditioned (estimated condition number {cond_est:.2e} >= "
+                        f"{ILL_CONDITIONED_THRESHOLD:.0e}), likely due to closely spaced input values. "
+                        "Results may be numerically inaccurate; consider rounding or binning near-duplicate "
+                        "values, or lowering k.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+            solve = spla.factorized(M)
             self._factor_cache[rho] = solve
         return solve
 

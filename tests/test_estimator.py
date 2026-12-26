@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Callable
 
 import numpy as np
@@ -599,3 +600,36 @@ def test_sample_weight_validation_errors() -> None:
     w_zero_fold[:20] = 0.0
     with pytest.raises(ValueError, match="zero total validation weight"):
         TrendFilterRegressorCV(k=1, lams=[0.1], cv=3).fit(X, y, sample_weight=w_zero_fold)
+
+
+def test_ill_conditioned_admm_warns_once_per_workspace() -> None:
+    """Closely spaced x values trigger an ill-conditioning UserWarning at most once per workspace."""
+    x = np.linspace(0.0, 1.0, 100)
+    h = x[1] - x[0]
+    y = np.sin(2.0 * np.pi * x)
+
+    # Well-spaced inputs should not warn
+    ws_ok = ADMMWorkspace.from_data(x, k=1)
+    with pytest.warns(UserWarning, match="ill-conditioned") as _:
+        # Use a tightly spaced copy to verify the warning fires, after checking well-spaced is clean
+        x_bad = x.copy()
+        x_bad[50] = x_bad[49] + 1e-7 * h
+        ws_bad = ADMMWorkspace.from_data(x_bad, k=1)
+        admm(x_bad, y, k=1, lam=0.5, workspace=ws_bad)
+
+    # Well-spaced workspace stays silent
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        admm(x, y, k=1, lam=0.5, workspace=ws_ok)
+    assert not [w for w in caught if "ill-conditioned" in str(w.message)]
+
+    # Subsequent solves on the same ill-conditioned workspace (even at new rho) do not spam warnings
+    with warnings.catch_warnings(record=True) as caught_repeat:
+        warnings.simplefilter("always")
+        admm(x_bad, y, k=1, lam=1.0, workspace=ws_bad)
+    assert not [w for w in caught_repeat if "ill-conditioned" in str(w.message)]
+
+    # End-to-end TrendFilterRegressor also surfaces the warning on closely spaced inputs
+    X = np.column_stack([x_bad, np.linspace(0.0, 1.0, 100)])
+    with pytest.warns(UserWarning, match="ill-conditioned"):
+        TrendFilterRegressor(k=1, lam=0.05, loss="gaussian", max_iter=20).fit(X, y)
