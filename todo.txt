@@ -5,3 +5,11 @@
     - Efficiency testing: do we need to roll our own CV class?
 - Performance profiling and benchmarking
 - Check conditioning of difference matrix in presence of closely spaced X values
+
+- Long term items:
+    - Add categorical variable support
+    - Can we extend to fitting a multivariate model with all interactions simultaeneously?
+        - Get rid of the additive structure, hold all fitted betas in an n-dimensional tensor where n is the number of input variables
+            - The basic idea in two dimensions is that we have a matrix that holds fitted beta values for every combination of unique x and y values. This should generalize to higher dimensions
+        - Would need to make the current difference matrix operator extend to higher dimensions
+        - Not clear how to handle categorical variables in this case
