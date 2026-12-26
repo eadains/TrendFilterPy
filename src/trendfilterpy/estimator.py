@@ -17,7 +17,7 @@ from sklearn.utils.validation import check_is_fitted, validate_data
 
 from trendfilterpy.losses import GammaLogLink, LossFunction
 from trendfilterpy.solvers import compute_lam_max, gsam, gsam_path
-from trendfilterpy.structs import FittedData, VariableData
+from trendfilterpy.structs import Dk, FittedData, VariableData
 
 LossName = Literal["gamma"]
 SelectionRule = Literal["min", "1se"]
@@ -168,6 +168,40 @@ class _BaseTrendFilterRegressor(RegressorMixin, BaseEstimator):
         """
         check_is_fitted(self)
         return self.loss_.mu(self.predict_linear(X))
+
+    def get_knots(self, tol: float = 1e-3) -> list[npt.NDArray[np.float64]]:
+        """Return the adaptively selected knot points for each input variable.
+
+        For an order-``k`` trend filter, a component exhibits a knot at the ``(l + k)``-th sorted
+        unique input value whenever the ``l``-th entry of ``D^{(x, k+1)} @ theta`` is non-zero
+        (Equation (15) of Sadhanala & Tibshirani, 2019). Because the ADMM solver stops at finite
+        precision for ``k >= 1``, differences with magnitude at most ``tol`` are treated as zero.
+
+        Parameters
+        ----------
+        tol : float, default=1e-3
+            Non-negative threshold on ``|D^{(x, k+1)} @ theta|`` above which a difference is
+            counted as a knot.
+
+        Returns
+        -------
+        list[npt.NDArray[np.float64]]
+            List of length ``n_features_in_`` in column order, where entry ``j`` is a sorted 1D
+            array of the selected knot locations for feature ``j`` (empty if the component is a
+            pure polynomial or shrunk to zero).
+        """
+        check_is_fitted(self)
+        if tol < 0 or not np.isfinite(tol):
+            raise ValueError(f"tol must be finite and non-negative, got {tol}.")
+
+        knots: list[npt.NDArray[np.float64]] = []
+        for component in self.components_:
+            unique_vals = component.var_data.unique_vals
+            theta = component.fitted_vals[component.var_data.unique_idxs]
+            diffs = Dk(unique_vals, component.k + 1) @ theta
+            knot_idxs = np.flatnonzero(np.abs(diffs) > tol) + component.k
+            knots.append(np.asarray(unique_vals[knot_idxs], dtype=np.float64))
+        return knots
 
 
 class TrendFilterRegressor(_BaseTrendFilterRegressor):

@@ -9,7 +9,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
-from trendfilterpy import GammaLogLink, TrendFilterRegressor, TrendFilterRegressorCV, VariableData
+from trendfilterpy import FittedData, GammaLogLink, TrendFilterRegressor, TrendFilterRegressorCV, VariableData
 from trendfilterpy.solvers import ADMMWorkspace, admm, compute_lam_max, gsam, gsam_path
 
 
@@ -303,3 +303,76 @@ def test_cv_loss_curve() -> None:
     np.testing.assert_allclose(curve.std_error, curve.fold_losses.std(axis=0, ddof=1) / np.sqrt(3))
     assert curve.lam_1se >= curve.lam_min
     assert curve.lam_selected == model.lam_ == curve.lam_1se
+
+
+def test_get_knots_validation_and_empty_components() -> None:
+    """get_knots checks fitted state, validates tol, and returns empty arrays for zeroed components."""
+    for est in (TrendFilterRegressor(), TrendFilterRegressorCV()):
+        with pytest.raises(NotFittedError):
+            est.get_knots()
+
+    X, y, _ = make_gamma_data(n=150, seed=19)
+    model = TrendFilterRegressor(k=1, lam=10.0).fit(X, y)
+
+    for bad_tol in (-1e-3, np.nan, np.inf):
+        with pytest.raises(ValueError, match="tol must be finite and non-negative"):
+            model.get_knots(tol=bad_tol)
+
+    knots = model.get_knots()
+    assert len(knots) == X.shape[1]
+    for feature_knots in knots:
+        assert feature_knots.shape == (0,)
+        assert feature_knots.dtype == np.float64
+
+
+@pytest.mark.parametrize("k", [0, 1, 2])
+def test_get_knots_orders_and_tolerance_monotonicity(k: int) -> None:
+    """get_knots returns sorted subsets of unique_vals and shrinks monotonically with tol."""
+    X, y, _ = make_gamma_data(n=250, seed=20 + k)
+    model = TrendFilterRegressor(k=k, lam=0.02).fit(X, y)
+
+    knots_loose = model.get_knots(tol=1e-4)
+    knots_tight = model.get_knots(tol=1e-2)
+    assert len(knots_loose) == len(knots_tight) == X.shape[1]
+
+    for j, (kl, kt) in enumerate(zip(knots_loose, knots_tight, strict=True)):
+        u = model.components_[j].var_data.unique_vals
+        assert np.all(np.diff(kl) > 0)
+        assert np.all(np.isin(kl, u[k : len(u) - 1]))
+        assert np.all(np.isin(kt, kl))
+        assert len(kt) <= len(kl)
+
+
+def test_get_knots_exact_locations_and_cv_inheritance() -> None:
+    """get_knots identifies exact knot locations for piecewise polynomials and works on CV estimator."""
+    X, y, _ = make_gamma_data(n=200, seed=25)
+    cv_model = TrendFilterRegressorCV(k=1, lams=[0.2, 0.02], cv=3, max_iter=30).fit(X, y)
+    cv_knots = cv_model.get_knots()
+    assert len(cv_knots) == X.shape[1]
+    # Feature 0 is |x| with a true knot at 0; at least one selected knot should lie near 0
+    assert len(cv_knots[0]) > 0
+    assert np.min(np.abs(cv_knots[0])) < 0.5
+
+    # Exact synthetic verification of knot indexing for k=0 (step) and k=1 (hinge)
+    x = np.array([0.0, 0.5, 1.0, 2.0, 3.5, 5.0])
+    vd = VariableData.from_vals(x)
+
+    # k=1: hinge at x[3] = 2.0 on col 0, pure linear on col 1
+    model_k1 = TrendFilterRegressor(k=1)
+    model_k1.components_ = [
+        FittedData.from_vals(k=1, var_data=vd, fitted_vals=np.maximum(x - 2.0, 0.0)),
+        FittedData.from_vals(k=1, var_data=vd, fitted_vals=3.0 * x - 1.0),
+    ]
+    model_k1.intercept_ = 0.0
+    model_k1.n_features_in_ = 2
+    knots_k1 = model_k1.get_knots(tol=1e-12)
+    np.testing.assert_allclose(knots_k1[0], [2.0])
+    assert knots_k1[1].size == 0
+
+    # k=0: step after x[2] = 1.0 (h_{l}(x) = 1{x > x[2]})
+    model_k0 = TrendFilterRegressor(k=0)
+    model_k0.components_ = [FittedData.from_vals(k=0, var_data=vd, fitted_vals=np.where(x > 1.0, 2.0, 0.0))]
+    model_k0.intercept_ = 0.0
+    model_k0.n_features_in_ = 1
+    knots_k0 = model_k0.get_knots(tol=1e-12)
+    np.testing.assert_allclose(knots_k0[0], [1.0])
