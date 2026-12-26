@@ -243,7 +243,7 @@ class FittedData:
         Parameters
         ----------
         k : int
-            Order of the trend filter (1 is linear, 2 quadratic, etc). Must be >= 1.
+            Order of the trend filter (0 is piecewise constant, 1 is linear, 2 quadratic, etc). Must be >= 0.
         var_data : VariableData
             Data for the input variable the component was fit against
         fitted_vals : npt.NDArray

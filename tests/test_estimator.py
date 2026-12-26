@@ -91,7 +91,7 @@ def test_predict_reproduces_training_fit() -> None:
         np.testing.assert_allclose(component.predict(X[:, j]), component.fitted_vals, atol=1e-8)
 
 
-@pytest.mark.parametrize("k", [1, 2, 3])
+@pytest.mark.parametrize("k", [0, 1, 2, 3])
 def test_supported_orders_fit(k: int) -> None:
     """Every supported trend filter order produces a finite fit."""
     X, y, _ = make_gamma_data(n=200, seed=3)
@@ -154,7 +154,14 @@ def test_rejects_invalid_params() -> None:
     with pytest.raises(ValueError, match="lam"):
         TrendFilterRegressor(lam=0.0).fit(X, y)
     with pytest.raises(ValueError, match="loss"):
-        TrendFilterRegressor(loss="poisson").fit(X, y)  # type: ignore[arg-type]
+        TrendFilterRegressor(loss="poisson").fit(X, y)  # type: ignore
+
+
+def test_tags_tolerate_unhashable_loss() -> None:
+    """Inspecting estimator tags before fit does not fail on invalid unhashable loss values."""
+    est = TrendFilterRegressor(loss=[])  # type: ignore
+    tags = est.__sklearn_tags__()
+    assert not tags.target_tags.positive_only
 
 
 def test_predict_before_fit_raises() -> None:

@@ -4,7 +4,7 @@ from typing import Literal, Self
 
 import numpy as np
 import numpy.typing as npt
-from sklearn.base import BaseEstimator, RegressorMixin
+from sklearn.base import BaseEstimator, RegressorMixin, _fit_context
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.utils import Tags
 from sklearn.utils._param_validation import Interval, StrOptions
@@ -12,7 +12,7 @@ from sklearn.utils.validation import check_is_fitted, validate_data
 
 from trendfilterpy.losses import GammaLogLink, LossFunction
 from trendfilterpy.solvers import gsam
-from trendfilterpy.structs import VariableData
+from trendfilterpy.structs import FittedData, VariableData
 
 LossName = Literal["gamma"]
 
@@ -35,8 +35,8 @@ class TrendFilterRegressor(RegressorMixin, BaseEstimator):
     Parameters
     ----------
     k : int, default=1
-        Order of the trend filter. 1 gives piecewise linear components, 2 piecewise quadratic, etc.
-        Must be >= 1.
+        Order of the trend filter. 0 gives piecewise constant components, 1 piecewise linear, 2
+        piecewise quadratic, etc. Must be >= 0.
     lam : float, default=0.1
         Regularization parameter. Must be > 0.
     loss : {"gamma"}, default="gamma"
@@ -76,6 +76,13 @@ class TrendFilterRegressor(RegressorMixin, BaseEstimator):
     >>> preds = model.predict(X)
     """
 
+    intercept_: float
+    components_: list[FittedData]
+    loss_: LossFunction
+    n_iter_: int
+    n_features_in_: int
+    feature_names_in_: npt.NDArray[np.str_]
+
     _parameter_constraints: dict = {
         "k": [Interval(Integral, 0, None, closed="left")],
         # lam = 0 makes the ADMM penalty parameter zero, which the fused lasso solve cannot handle
@@ -113,11 +120,12 @@ class TrendFilterRegressor(RegressorMixin, BaseEstimator):
         tags = super().__sklearn_tags__()
         # Tags are read on unfitted instances and before parameter validation, so an unrecognized
         # loss name must not raise here. Invalid values are rejected by fit instead.
-        loss_cls = LOSSES.get(self.loss)
+        loss_cls = LOSSES.get(self.loss) if isinstance(self.loss, str) else None
         tags.target_tags.positive_only = loss_cls is not None and loss_cls.requires_positive_y
         tags.input_tags.sparse = False
         return tags
 
+    @_fit_context(prefer_skip_nested_validation=True)
     def fit(self, X: npt.ArrayLike, y: npt.ArrayLike) -> Self:
         """Fit the additive trend filtering model.
 
@@ -135,7 +143,6 @@ class TrendFilterRegressor(RegressorMixin, BaseEstimator):
         TrendFilterRegressor
             Fitted estimator
         """
-        self._validate_params()
         # The kth order difference matrices need at least k + 2 points to have any rows
         X, y = validate_data(self, X, y, dtype=np.float64, y_numeric=True, ensure_min_samples=self.k + 2)
 
@@ -146,12 +153,17 @@ class TrendFilterRegressor(RegressorMixin, BaseEstimator):
             )
 
         var_data = []
-        for j in range(self.n_features_in_):
+        for j in range(X.shape[1]):
             data = VariableData.from_vals(X[:, j])
             n_unique = len(data.unique_vals)
             if n_unique < self.k + 2:
+                feature_label = (
+                    f"Feature {j} ({self.feature_names_in_[j]!r})"
+                    if hasattr(self, "feature_names_in_")
+                    else f"Feature {j}"
+                )
                 raise ValueError(
-                    f"Feature {j} has {n_unique} distinct values but an order {self.k} trend filter "
+                    f"{feature_label} has {n_unique} distinct values but an order {self.k} trend filter "
                     f"requires at least {self.k + 2}. Drop the feature or lower k."
                 )
             var_data.append(data)

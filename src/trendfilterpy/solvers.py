@@ -231,7 +231,7 @@ def gsam(
     y : npt.NDArray
         Outcome values to be fitted
     k : int
-        Order of the trend filter (1 is linear, 2 quadratic, etc). Must be >= 1.
+        Order of the trend filter (0 is piecewise constant, 1 is linear, 2 quadratic, etc). Must be >= 0.
     lam : float
         Regularization parameter
     loss : LossFunction
