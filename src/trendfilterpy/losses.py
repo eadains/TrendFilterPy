@@ -14,20 +14,22 @@ class LossFunction(ABC):
         pass
 
     @abstractmethod
-    def neg_loglik(self, y: npt.NDArray, theta: npt.NDArray) -> npt.NDArray:
+    def neg_loglik(self, y: npt.NDArray, theta: npt.NDArray, sample_weight: npt.NDArray | None = None) -> npt.NDArray:
         pass
 
     @abstractmethod
     def grad(self, y: npt.NDArray, theta: npt.NDArray) -> npt.NDArray:
         pass
 
-    def null_intercept(self, y: npt.NDArray) -> float:
+    def null_intercept(self, y: npt.NDArray, sample_weight: npt.NDArray | None = None) -> float:
         """Compute the intercept minimizing the loss for an intercept-only model.
 
         Parameters
         ----------
         y : npt.NDArray
             Target values
+        sample_weight : npt.NDArray | None, default=None
+            Optional non-negative observation weights
 
         Returns
         -------
@@ -35,7 +37,7 @@ class LossFunction(ABC):
             Optimal intercept on the linear predictor scale
         """
         n = len(y)
-        res = minimize_scalar(lambda b: float(self.neg_loglik(y, np.full(n, b))))
+        res = minimize_scalar(lambda b: float(self.neg_loglik(y, np.full(n, b), sample_weight=sample_weight)))
         return float(res.x)
 
 
@@ -50,12 +52,19 @@ class GammaLogLink(LossFunction):
     def mu(self, theta: npt.NDArray) -> npt.NDArray:  # mu = exp(theta)
         return np.exp(theta)
 
-    def neg_loglik(self, y: npt.NDArray, theta: npt.NDArray) -> npt.NDArray:  # (1/n) sum -l(y_i, theta_i)
-        return self.nu * np.mean(theta + y * np.exp(-theta))
+    def neg_loglik(
+        self, y: npt.NDArray, theta: npt.NDArray, sample_weight: npt.NDArray | None = None
+    ) -> npt.NDArray:  # (1/W) sum w_i * (-l(y_i, theta_i))
+        losses = theta + y * np.exp(-theta)
+        if sample_weight is None:
+            return self.nu * np.mean(losses)
+        return self.nu * np.average(losses, weights=sample_weight)
 
     def grad(self, y: npt.NDArray, theta: npt.NDArray) -> npt.NDArray:  # r_i = -l_dot(y_i, theta_i)
         return self.nu * (1.0 - y * np.exp(-theta))
 
-    def null_intercept(self, y: npt.NDArray) -> float:
-        """Compute the closed-form intercept log(mean(y)) for the gamma log-link model."""
-        return float(np.log(np.mean(y)))
+    def null_intercept(self, y: npt.NDArray, sample_weight: npt.NDArray | None = None) -> float:
+        """Compute the closed-form intercept log(weighted_mean(y)) for the gamma log-link model."""
+        if sample_weight is None:
+            return float(np.log(np.mean(y)))
+        return float(np.log(np.average(y, weights=sample_weight)))

@@ -28,9 +28,11 @@ class ADMMWorkspace:
     DtD : sp.csc_matrix
         Gram matrix ``D.T @ D`` in CSC format
     W : sp.csc_matrix
-        Diagonal observation weight matrix in CSC format
+        Diagonal observation weight matrix in CSC format (normalized by ``w_scale``)
     rho_scale : float
         Grid-spacing factor ``((x[-1] - x[0]) / n) ** k`` from Eq. (19) of Ramdas & Tibshirani (2016)
+    w_scale : float
+        Mean observation weight used to normalize ``W`` and ``lam`` for constant-scaling invariance
     """
 
     D: sp.csc_matrix
@@ -38,6 +40,7 @@ class ADMMWorkspace:
     DtD: sp.csc_matrix
     W: sp.csc_matrix
     rho_scale: float
+    w_scale: float = 1.0
     _factor_cache: dict[float, Callable[[npt.NDArray], npt.NDArray]] = field(default_factory=dict)
 
     @classmethod
@@ -66,9 +69,15 @@ class ADMMWorkspace:
         D = (sp.diags(dw) @ Dk(x, k)).tocsc()
         Dt = D.T.tocsc()
         DtD = (Dt @ D).tocsc()
-        W = sp.identity(n, format="csc") if w is None else sp.diags(w, format="csc")
+        if w is None:
+            w_scale = 1.0
+            W = sp.identity(n, format="csc")
+        else:
+            w_arr = np.asarray(w, dtype=np.float64)
+            w_scale = float(np.mean(w_arr))
+            W = sp.diags(w_arr / w_scale, format="csc")
         rho_scale = float(((x[-1] - x[0]) / n) ** k)
-        return cls(D=D, Dt=Dt, DtD=DtD, W=W, rho_scale=rho_scale)
+        return cls(D=D, Dt=Dt, DtD=DtD, W=W, rho_scale=rho_scale, w_scale=w_scale)
 
     def get_solver(self, rho: float) -> Callable[[npt.NDArray], npt.NDArray]:
         """Return a cached sparse LU solver for ``W + rho * D^T D``.
@@ -203,10 +212,11 @@ def _admm_solve(
     ws = ADMMWorkspace.from_data(x, k, w) if workspace is None else workspace
     D = ws.D
     Dt = ws.Dt
-    rho = lam * ws.rho_scale  # Equation (19)
+    lam_scaled = lam / ws.w_scale
+    rho = lam_scaled * ws.rho_scale  # Equation (19)
     solve = ws.get_solver(rho)
 
-    Wy = y if w is None else w * y
+    Wy = y if w is None else (w / ws.w_scale) * y
 
     if warm_state is not None:
         alpha = warm_state[0].copy()
@@ -226,7 +236,7 @@ def _admm_solve(
         Db = D @ beta
 
         # Equation (12)
-        alpha = fused_lasso(Db - u, lam / rho)
+        alpha = fused_lasso(Db - u, lam_scaled / rho)
 
         # Equation (11)
         u = u + (alpha - Db)
@@ -310,15 +320,17 @@ def _tf_smoother_with_state(
     warm_state: tuple[npt.NDArray, npt.NDArray] | None = None,
 ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray] | None]:
     """Run 1D trend filtering and return both fitted values and updated ADMM state."""
-    # Mean of observed value for each unique value of x
-    z_bar = np.bincount(var_data.inv_idxs, weights=z) / var_data.counts
+    # Weighted mean of observed value for each unique value of x
+    z_bar = np.bincount(var_data.inv_idxs, weights=var_data.w * z) / var_data.unique_weights
     if k == 0:
         # Order 0 is the fused lasso itself, so the ADMM splitting has nothing to solve for and the
-        # DP gives the exact solution directly
-        g = fused_lasso(z_bar, lam, var_data.counts.astype(np.float64))
+        # DP gives the exact solution directly. Normalize weights and lam by mean unique weight
+        # for numerical invariance under constant weight rescaling.
+        w_scale = float(np.mean(var_data.unique_weights))
+        g = fused_lasso(z_bar, lam / w_scale, var_data.unique_weights / w_scale)
         return g[var_data.inv_idxs], None
     g, new_state = _admm_solve(
-        var_data.unique_vals, z_bar, k=k, lam=lam, w=var_data.counts, workspace=workspace, warm_state=warm_state
+        var_data.unique_vals, z_bar, k=k, lam=lam, w=var_data.unique_weights, workspace=workspace, warm_state=warm_state
     )
     return g[var_data.inv_idxs], new_state
 
@@ -389,13 +401,15 @@ def compute_lam_max(var_data: list[VariableData], y: npt.NDArray, loss: LossFunc
     without invoking ADMM.
     """
     n = len(y)
-    beta0 = loss.null_intercept(y)
+    w = var_data[0].w
+    w_tot = float(np.sum(w))
+    beta0 = loss.null_intercept(y, sample_weight=w)
     r0 = loss.grad(y, np.full(n, beta0, dtype=np.float64))
 
     lam_max = 0.0
     for vd in var_data:
-        r0_bar = np.bincount(vd.inv_idxs, weights=r0) / vd.counts
-        norm_n = float(np.sqrt(np.sum(vd.counts * r0_bar**2) / n))
+        r0_bar = np.bincount(vd.inv_idxs, weights=vd.w * r0) / vd.unique_weights
+        norm_n = float(np.sqrt(np.sum(vd.unique_weights * r0_bar**2) / w_tot))
         lam_max = max(lam_max, norm_n)
 
     return lam_max if lam_max > 0.0 and np.isfinite(lam_max) else 1.0
@@ -418,9 +432,14 @@ def _gsam_solve(
     """Run block proximal gradient GSAM with optional workspaces and warm-start state."""
     n = len(var_data[0].x)
     p = len(var_data)
+    w = var_data[0].w
+    w_tot = float(np.sum(w))
+    w_norm = w / w_tot
 
     if workspaces is None:
-        workspaces = [ADMMWorkspace.from_data(vd.unique_vals, k, vd.counts) if k > 0 else None for vd in var_data]
+        workspaces = [
+            ADMMWorkspace.from_data(vd.unique_vals, k, vd.unique_weights) if k > 0 else None for vd in var_data
+        ]
 
     F = np.zeros((n, p)) if F_init is None else np.array(F_init, dtype=np.float64, copy=True)
     beta = 0.0 if beta_init is None else float(beta_init)
@@ -434,44 +453,46 @@ def _gsam_solve(
         # Step (3)
         theta = beta + F.sum(axis=1)
         r = loss.grad(y, theta)
+        g_curr = loss.neg_loglik(y, theta, sample_weight=w)
 
         t = t0
         trial_states: list[tuple[np.ndarray, np.ndarray] | None] = [None] * p
         while True:
             F_new = np.empty_like(F)
             # Step (4) (incorrectly denoted as the sum in the paper instead of the mean)
-            beta_new = beta - t * float(np.mean(r))
+            beta_new = beta - t * float(np.dot(w_norm, r))
             for j in range(p):
                 # Step (6)
                 f_inter, trial_states[j] = _tf_smoother_with_state(
                     F[:, j] - t * r,
                     var_data[j],
                     k=k,
-                    lam=n * t * lam**2,
+                    lam=w_tot * t * lam**2,
                     workspace=workspaces[j],
                     warm_state=admm_states[j],
                 )
-                f_inter -= np.mean(f_inter)  # Sum to zero constraint for identifiability
+                f_inter -= float(np.dot(w_norm, f_inter))  # Weighted sum-to-zero constraint for identifiability
                 # Step (7)
-                norm_n = float(np.linalg.norm(f_inter, ord=2) / np.sqrt(n))
+                norm_n = float(np.sqrt(np.dot(w_norm, f_inter**2)))
                 scale = max(0.0, 1.0 - t * lam / norm_n) if norm_n > 0.0 else 0.0
                 F_new[:, j] = scale * f_inter
 
             theta_new = beta_new + F_new.sum(axis=1)
-            g_new = loss.neg_loglik(y, theta_new)
+            g_new = loss.neg_loglik(y, theta_new, sample_weight=w)
             dtheta = theta_new - theta
 
             # Evaluate line search
-            # Surrogate based on equations (9) and (10), this checks if the current step size satifies
+            # Surrogate based on equations (9) and (10), this checks if the current step size satisfies
             # the majorizing inequality
-            param_diff_sq = (beta_new - beta) ** 2 + np.sum(np.mean((F_new - F) ** 2, axis=0))
-            surrogate = loss.neg_loglik(y, theta) + np.mean(r * dtheta) + (1.0 / (2 * t)) * param_diff_sq
+            dF = F_new - F
+            param_diff_sq = (beta_new - beta) ** 2 + float(np.sum(w_norm @ (dF**2)))
+            surrogate = g_curr + float(np.dot(w_norm, r * dtheta)) + (1.0 / (2 * t)) * param_diff_sq
             if g_new <= surrogate + 1e-12 or t < 1e-10:
                 break
             t *= 0.5
 
         admm_states = trial_states
-        change = np.sqrt(np.mean((F_new - F) ** 2) + (beta_new - beta) ** 2)
+        change = float(np.sqrt(np.mean(w_norm @ (dF**2)) + (beta_new - beta) ** 2))
         F, beta = F_new, beta_new
         if change < tol:
             n_iter, converged = i + 1, True
@@ -592,10 +613,10 @@ def gsam_path(
     p = len(var_data)
 
     workspaces: list[ADMMWorkspace | None] = [
-        ADMMWorkspace.from_data(vd.unique_vals, k, vd.counts) if k > 0 else None for vd in var_data
+        ADMMWorkspace.from_data(vd.unique_vals, k, vd.unique_weights) if k > 0 else None for vd in var_data
     ]
 
-    beta: float = loss.null_intercept(y)
+    beta: float = loss.null_intercept(y, sample_weight=var_data[0].w)
     F = np.zeros((n, p), dtype=np.float64)
     admm_states: list[tuple[np.ndarray, np.ndarray] | None] = [None] * p
 

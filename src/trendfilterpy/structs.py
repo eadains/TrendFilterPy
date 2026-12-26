@@ -28,6 +28,9 @@ class VariableData:
     inv_idxs : npt.NDArray
         Array containing indices that will reconstruct x from the array of unique values.
         Has length equal to x.
+    unique_weights : npt.NDArray
+        Array containing the summed observation weight for each unique value in x.
+        Has length equal to unique_vals.
     """
 
     x: npt.NDArray
@@ -36,6 +39,18 @@ class VariableData:
     unique_idxs: npt.NDArray
     counts: npt.NDArray
     inv_idxs: npt.NDArray
+    unique_weights: npt.NDArray
+
+    def __post_init__(self) -> None:
+        """Validate dimensionality and weight invariants."""
+        if self.x.ndim != 1:
+            raise ValueError(f"x must be 1-dimensional, got shape {self.x.shape}.")
+        if self.w.shape != self.x.shape:
+            raise ValueError(f"w must match shape of x ({self.x.shape}), got {self.w.shape}.")
+        if not np.all(np.isfinite(self.w)) or np.any(self.w < 0):
+            raise ValueError("w must contain finite non-negative values.")
+        if np.any(self.unique_weights <= 0):
+            raise ValueError("Every unique value in x must have strictly positive total weight.")
 
     @classmethod
     def from_vals(cls, x: npt.NDArray, w: npt.NDArray | None = None) -> Self:
@@ -45,23 +60,34 @@ class VariableData:
         ----------
         x : npt.NDArray
             1-dimensional input array
-        w : npt.NDArray
-            Array containing weights with shape that matches x
+        w : npt.NDArray | None
+            Optional 1-dimensional non-negative weight array with shape matching x
 
         Returns
         -------
         VariableData
             Instantiated VariableData object
         """
+        x_arr = np.asarray(x, dtype=np.float64)
+        if x_arr.ndim != 1:
+            raise ValueError(f"x must be 1-dimensional, got shape {x_arr.shape}.")
+        w_arr = np.ones(len(x_arr), dtype=np.float64) if w is None else np.asarray(w, dtype=np.float64)
+        if w_arr.shape != x_arr.shape:
+            raise ValueError(f"w must match shape of x ({x_arr.shape}), got {w_arr.shape}.")
         unique_vals, unique_idxs, inv_idxs, counts = np.unique(
-            x, return_index=True, return_inverse=True, return_counts=True
+            x_arr, return_index=True, return_inverse=True, return_counts=True
         )
-        if w is None:
-            w = np.ones_like(x)
+        unique_weights = np.bincount(inv_idxs, weights=w_arr).astype(np.float64)
 
-        return cls(x=x, w=w, unique_vals=unique_vals, unique_idxs=unique_idxs, counts=counts, inv_idxs=inv_idxs)
-
-    # TODO: Add post init that verifies x is one dimensional and w matches shape
+        return cls(
+            x=x_arr,
+            w=w_arr,
+            unique_vals=unique_vals,
+            unique_idxs=unique_idxs,
+            counts=counts,
+            inv_idxs=inv_idxs,
+            unique_weights=unique_weights,
+        )
 
 
 def D1(n: int) -> sp.csc_matrix:

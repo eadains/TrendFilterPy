@@ -13,7 +13,7 @@ from sklearn.model_selection import BaseCrossValidator, check_cv
 from sklearn.utils import Tags
 from sklearn.utils._param_validation import Interval, StrOptions
 from sklearn.utils.parallel import Parallel, delayed
-from sklearn.utils.validation import check_is_fitted, validate_data
+from sklearn.utils.validation import _check_sample_weight, check_is_fitted, validate_data
 
 from trendfilterpy.losses import GammaLogLink, LossFunction
 from trendfilterpy.solvers import compute_lam_max, gsam, gsam_path
@@ -86,13 +86,55 @@ class MarginalEffect:
     feature_name: str | None = None
 
 
+def _validate_sample_weight(
+    sample_weight: npt.ArrayLike | float | None, X: npt.NDArray, k: int
+) -> npt.NDArray[np.float64]:
+    """Validate and normalize ``sample_weight`` to a 1D float64 array of non-negative weights."""
+    sw = np.asarray(
+        _check_sample_weight(sample_weight, X, dtype=np.float64, ensure_non_negative=True), dtype=np.float64
+    )
+    if not np.all(np.isfinite(sw)):
+        raise ValueError("sample_weight must contain only finite values.")
+    n_pos = int(np.count_nonzero(sw > 0))
+    if n_pos == 0:
+        raise ValueError("sample_weight must have a strictly positive sum.")
+    if n_pos < k + 2:
+        raise ValueError(
+            f"Found {n_pos} samples with positive weight, but an order {k} trend filter requires at least {k + 2}."
+        )
+    return sw
+
+
+def _validate_sample_weight(
+    sample_weight: npt.ArrayLike | float | None, X: npt.NDArray, k: int
+) -> npt.NDArray[np.float64]:
+    """Validate and normalize ``sample_weight`` to a 1D float64 array of non-negative weights."""
+    sw = np.asarray(
+        _check_sample_weight(sample_weight, X, dtype=np.float64, ensure_non_negative=True), dtype=np.float64
+    )
+    if not np.all(np.isfinite(sw)):
+        raise ValueError("sample_weight must contain only finite values.")
+    n_pos = int(np.count_nonzero(sw > 0))
+    if n_pos == 0:
+        raise ValueError("sample_weight must have a strictly positive sum.")
+    if n_pos < k + 2:
+        raise ValueError(
+            f"Found {n_pos} samples with positive weight, but an order {k} trend filter requires at least {k + 2}."
+        )
+    return sw
+
+
 def _build_var_data(
-    X: npt.NDArray, k: int, feature_names: npt.NDArray[np.str_] | None = None, context: str = ""
+    X: npt.NDArray,
+    k: int,
+    w: npt.NDArray | None = None,
+    feature_names: npt.NDArray[np.str_] | None = None,
+    context: str = "",
 ) -> list[VariableData]:
     """Construct ``VariableData`` for every column of ``X`` and validate uniqueness."""
     var_data: list[VariableData] = []
     for j in range(X.shape[1]):
-        data = VariableData.from_vals(X[:, j])
+        data = VariableData.from_vals(X[:, j], w=w)
         n_unique = len(data.unique_vals)
         if n_unique < k + 2:
             feature_label = f"Feature {j} ({feature_names[j]!r})" if feature_names is not None else f"Feature {j}"
@@ -340,17 +382,20 @@ class TrendFilterRegressor(_BaseTrendFilterRegressor):
         self.t0 = t0
 
     @_fit_context(prefer_skip_nested_validation=True)
-    def fit(self, X: npt.ArrayLike, y: npt.ArrayLike) -> Self:
+    def fit(self, X: npt.ArrayLike, y: npt.ArrayLike, sample_weight: npt.ArrayLike | float | None = None) -> Self:
         """Fit the additive trend filtering model.
 
         Parameters
         ----------
         X : array-like of shape (n_samples, n_features)
             Training data. Each column is fit with its own trend filtered component and must hold
-            at least k + 2 distinct values.
+            at least k + 2 distinct values among positively weighted samples.
         y : array-like of shape (n_samples,)
             Target values. Must be strictly positive for likelihoods that require it, such as the
             gamma loss.
+        sample_weight : array-like of shape (n_samples,), float, or None, default=None
+            Individual non-negative weights for each sample. If ``None``, all samples are given
+            unit weight. Samples with zero weight are excluded from fitting.
 
         Returns
         -------
@@ -360,11 +405,14 @@ class TrendFilterRegressor(_BaseTrendFilterRegressor):
         # The kth order difference matrices need at least k + 2 points to have any rows
         X, y = validate_data(self, X, y, dtype=np.float64, y_numeric=True, ensure_min_samples=self.k + 2)
         loss = self._resolve_loss(y)
+        sw = _validate_sample_weight(sample_weight, X, k=self.k)
+        pos_mask = sw > 0
+        X_fit, y_fit, sw_fit = (X[pos_mask], y[pos_mask], sw[pos_mask]) if not np.all(pos_mask) else (X, y, sw)
         feature_names = getattr(self, "feature_names_in_", None)
-        var_data = _build_var_data(X, k=self.k, feature_names=feature_names)
+        var_data = _build_var_data(X_fit, k=self.k, w=sw_fit, feature_names=feature_names)
 
         self.intercept_, self.components_, self.n_iter_, converged = gsam(
-            var_data, y, k=self.k, lam=self.lam, loss=loss, max_iter=self.max_iter, tol=self.tol, t0=self.t0
+            var_data, y_fit, k=self.k, lam=self.lam, loss=loss, max_iter=self.max_iter, tol=self.tol, t0=self.t0
         )
         self.loss_ = loss
 
@@ -383,6 +431,8 @@ def _fit_and_score_fold(
     val_idx: npt.NDArray,
     X: npt.NDArray,
     y: npt.NDArray,
+    sample_weight: npt.NDArray,
+    use_sample_weight: bool,
     k: int,
     lams_grid: npt.NDArray,
     loss_name: LossName,
@@ -394,16 +444,25 @@ def _fit_and_score_fold(
     feature_names: npt.NDArray[np.str_] | None,
 ) -> tuple[npt.NDArray, list[tuple[float, list[FittedData]]]]:
     """Fit a warm-started regularization path on one CV fold and score on its validation split."""
-    if len(train_idx) < k + 2:
+    train_sw = sample_weight[train_idx]
+    train_pos = train_sw > 0
+    X_train = X[train_idx][train_pos]
+    y_train = y[train_idx][train_pos]
+    w_train = train_sw[train_pos]
+
+    if len(y_train) < k + 2:
         raise ValueError(
-            f"CV fold {fold_idx} has {len(train_idx)} training samples but an order {k} trend filter "
-            f"requires at least {k + 2}."
+            f"CV fold {fold_idx} has {len(y_train)} training samples with positive weight but an order {k} "
+            f"trend filter requires at least {k + 2}."
         )
 
-    X_train, y_train = X[train_idx], y[train_idx]
-    X_val, y_val = X[val_idx], y[val_idx]
+    X_val, y_val, w_val = X[val_idx], y[val_idx], sample_weight[val_idx]
+    if float(np.sum(w_val)) <= 0.0:
+        raise ValueError(f"CV fold {fold_idx} has zero total validation weight.")
 
-    train_var_data = _build_var_data(X_train, k=k, feature_names=feature_names, context=f" in CV fold {fold_idx}")
+    train_var_data = _build_var_data(
+        X_train, k=k, w=w_train, feature_names=feature_names, context=f" in CV fold {fold_idx}"
+    )
     path_results = gsam_path(train_var_data, y_train, k=k, lams=lams_grid, loss=loss, max_iter=max_iter, tol=tol, t0=t0)
 
     scores = np.empty(len(lams_grid), dtype=np.float64)
@@ -419,12 +478,15 @@ def _fit_and_score_fold(
             eta_val = np.full(len(y_val), beta, dtype=np.float64) + np.column_stack(
                 [comp.predict(X_val[:, j]) for j, comp in enumerate(components)]
             ).sum(axis=1)
-            scores[idx] = -float(loss.neg_loglik(y_val, eta_val))
+            scores[idx] = -float(loss.neg_loglik(y_val, eta_val, sample_weight=w_val))
         else:
             assert shell is not None
             shell.intercept_ = beta
             shell.components_ = components
-            scores[idx] = float(scorer(shell, X_val, y_val))
+            if use_sample_weight:
+                scores[idx] = float(scorer(shell, X_val, y_val, sample_weight=w_val))
+            else:
+                scores[idx] = float(scorer(shell, X_val, y_val))
         models.append((beta, components))
 
     return scores, models
@@ -558,17 +620,21 @@ class TrendFilterRegressorCV(_BaseTrendFilterRegressor):
         return np.sort(lams_grid)[::-1]
 
     @_fit_context(prefer_skip_nested_validation=True)
-    def fit(self, X: npt.ArrayLike, y: npt.ArrayLike) -> Self:
+    def fit(self, X: npt.ArrayLike, y: npt.ArrayLike, sample_weight: npt.ArrayLike | float | None = None) -> Self:
         """Select ``lam`` by cross-validation and refit on the full dataset.
 
         Parameters
         ----------
         X : array-like of shape (n_samples, n_features)
-            Training data. Each column must hold at least ``k + 2`` distinct values on the full
-            dataset and within every CV training fold.
+            Training data. Each column must hold at least ``k + 2`` distinct values among
+            positively weighted samples on the full dataset and within every CV training fold.
         y : array-like of shape (n_samples,)
             Target values. Must be strictly positive for likelihoods that require it, such as the
             gamma loss.
+        sample_weight : array-like of shape (n_samples,), float, or None, default=None
+            Individual non-negative weights for each sample. If ``None``, all samples are given
+            unit weight. Weights are propagated to fold fitting, validation scoring, and the final
+            full-data refit.
 
         Returns
         -------
@@ -577,13 +643,17 @@ class TrendFilterRegressorCV(_BaseTrendFilterRegressor):
         """
         X, y = validate_data(self, X, y, dtype=np.float64, y_numeric=True, ensure_min_samples=self.k + 2)
         loss = self._resolve_loss(y)
+        sw = _validate_sample_weight(sample_weight, X, k=self.k)
+        pos_mask = sw > 0
+        X_fit, y_fit, sw_fit = (X[pos_mask], y[pos_mask], sw[pos_mask]) if not np.all(pos_mask) else (X, y, sw)
         feature_names = getattr(self, "feature_names_in_", None)
-        var_data = _build_var_data(X, k=self.k, feature_names=feature_names)
-        lams_grid = self._resolve_lams(var_data, y, loss)
+        var_data = _build_var_data(X_fit, k=self.k, w=sw_fit, feature_names=feature_names)
+        lams_grid = self._resolve_lams(var_data, y_fit, loss)
 
         cv_splitter = check_cv(self.cv, y, classifier=False)
         splits = list(cv_splitter.split(X, y))
         scorer = None if self.scoring is None else check_scoring(self, scoring=self.scoring)
+        use_sample_weight = sample_weight is not None
 
         fold_outputs = Parallel(n_jobs=self.n_jobs)(
             delayed(_fit_and_score_fold)(
@@ -592,6 +662,8 @@ class TrendFilterRegressorCV(_BaseTrendFilterRegressor):
                 val_idx=val_idx,
                 X=X,
                 y=y,
+                sample_weight=sw,
+                use_sample_weight=use_sample_weight,
                 k=self.k,
                 lams_grid=lams_grid,
                 loss_name=self.loss,
@@ -623,21 +695,21 @@ class TrendFilterRegressorCV(_BaseTrendFilterRegressor):
         beta_warm = float(np.mean([beta_f for beta_f, _ in best_fold_models]))
         F_warm = np.column_stack(
             [
-                np.mean([comps_f[j].predict(X[:, j]) for _, comps_f in best_fold_models], axis=0)
-                for j in range(X.shape[1])
+                np.mean([comps_f[j].predict(X_fit[:, j]) for _, comps_f in best_fold_models], axis=0)
+                for j in range(X_fit.shape[1])
             ]
         )
-        F_warm -= F_warm.mean(axis=0, keepdims=True)
+        F_warm -= np.average(F_warm, axis=0, weights=sw_fit)
 
-        beta_null = loss.null_intercept(y)
+        beta_null = loss.null_intercept(y_fit, sample_weight=sw_fit)
         theta_warm = beta_warm + F_warm.sum(axis=1)
-        use_warm = np.all(np.isfinite(theta_warm)) and float(loss.neg_loglik(y, theta_warm)) < float(
-            loss.neg_loglik(y, np.full(len(y), beta_null, dtype=np.float64))
-        )
+        use_warm = np.all(np.isfinite(theta_warm)) and float(
+            loss.neg_loglik(y_fit, theta_warm, sample_weight=sw_fit)
+        ) < float(loss.neg_loglik(y_fit, np.full(len(y_fit), beta_null, dtype=np.float64), sample_weight=sw_fit))
 
         self.intercept_, self.components_, self.n_iter_, converged = gsam(
             var_data,
-            y,
+            y_fit,
             k=self.k,
             lam=self.lam_,
             loss=loss,
@@ -696,7 +768,6 @@ class TrendFilterRegressorCV(_BaseTrendFilterRegressor):
         )
 
 
-__all__ = ["CVLossCurve", "LOSSES", "LossName", "SelectionRule", "TrendFilterRegressor", "TrendFilterRegressorCV"]
 __all__ = [
     "CVLossCurve",
     "LOSSES",

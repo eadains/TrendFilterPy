@@ -51,7 +51,27 @@ def make_gamma_data(n: int = 400, seed: int = 0) -> tuple[np.ndarray, np.ndarray
     return X, y, mu
 
 
-@parametrize_with_checks([TrendFilterRegressor(max_iter=20), TrendFilterRegressorCV(max_iter=20, n_lams=3, cv=3)])
+def _expected_failed_checks(estimator: BaseEstimator) -> dict[str, str]:
+    """Return sklearn checks whose hardcoded toy inputs violate k + 2 distinct values per column."""
+    if getattr(estimator, "k", 0) < 1:
+        return {}
+    reason = "sklearn check uses a toy feature column with only 2 distinct values, while k=1 requires k + 2 = 3"
+    failed = {"check_sample_weights_shape": reason, "check_sample_weights_not_overwritten": reason}
+    if isinstance(estimator, TrendFilterRegressorCV):
+        fold_reason = "sklearn check uses a 3-value block-sorted column leaving only 2 distinct values in CV fold 0"
+        failed["check_sample_weights_pandas_series"] = fold_reason
+        failed["check_sample_weights_not_an_array"] = fold_reason
+    return failed
+
+
+@parametrize_with_checks(
+    [
+        TrendFilterRegressor(k=0, max_iter=20),
+        TrendFilterRegressor(max_iter=20),
+        TrendFilterRegressorCV(max_iter=20, n_lams=3, cv=3),
+    ],
+    expected_failed_checks=_expected_failed_checks,
+)
 def test_sklearn_compatible_estimator(estimator: BaseEstimator, check: Callable) -> None:
     """Run scikit-learn's estimator compliance suite."""
     check(estimator)
@@ -439,3 +459,143 @@ def test_marginal_effects_feature_names_and_cv() -> None:
     single = TrendFilterRegressor(k=1, lam=0.05).fit(X[:, :1], y)
     (eff0,) = single.marginal_effects()
     np.testing.assert_allclose(eff0.response, single.predict(eff0.x[:, None]), atol=1e-8)
+
+
+@pytest.mark.parametrize("k", [0, 1, 2])
+def test_sample_weight_unit_and_constant_scaling_invariance(k: int) -> None:
+    """Unit weights and arbitrary positive constant weight scaling reproduce the unweighted fit."""
+    X, y, _ = make_gamma_data(n=160, seed=40 + k)
+    base = TrendFilterRegressor(k=k, lam=0.05).fit(X, y)
+
+    for sw in (np.ones(len(y)), 5.0, np.full(len(y), 1e-6), np.full(len(y), 1e6)):
+        weighted = TrendFilterRegressor(k=k, lam=0.05).fit(X, y, sample_weight=sw)
+        np.testing.assert_allclose(weighted.intercept_, base.intercept_, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(weighted.predict(X), base.predict(X), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(weighted.predict_components(X), base.predict_components(X), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("k", [0, 1])
+def test_sample_weight_integer_replication_equivalence(k: int) -> None:
+    """Integer weights (including zeros) match fitting on correspondingly repeated/dropped rows."""
+    rng = np.random.default_rng(45 + k)
+    X, y, _ = make_gamma_data(n=80, seed=45 + k)
+    sw = rng.integers(0, 5, size=len(y))
+    # Guarantee enough positively weighted rows
+    sw[:10] = np.maximum(sw[:10], 1)
+
+    X_rep = np.repeat(X, sw, axis=0)
+    y_rep = np.repeat(y, sw)
+
+    m_weighted = TrendFilterRegressor(k=k, lam=0.05).fit(X, y, sample_weight=sw)
+    m_repeated = TrendFilterRegressor(k=k, lam=0.05).fit(X_rep, y_rep)
+
+    np.testing.assert_allclose(m_weighted.intercept_, m_repeated.intercept_, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(m_weighted.predict(X), m_repeated.predict(X), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(m_weighted.predict_components(X), m_repeated.predict_components(X), rtol=1e-6, atol=1e-6)
+
+
+def test_sample_weight_zero_excludes_samples() -> None:
+    """Zero-weight samples do not affect the fit and can still be predicted via the basis."""
+    X, y, _ = make_gamma_data(n=150, seed=50)
+    sw = np.ones(len(y), dtype=np.float64)
+    # Give extreme outliers zero weight so any leakage would visibly corrupt the fit
+    y_corrupt = y.copy()
+    sw[:15] = 0.0
+    y_corrupt[:15] = 1e6
+
+    m_zero = TrendFilterRegressor(k=1, lam=0.05).fit(X, y_corrupt, sample_weight=sw)
+    m_drop = TrendFilterRegressor(k=1, lam=0.05).fit(X[15:], y[15:])
+
+    np.testing.assert_allclose(m_zero.intercept_, m_drop.intercept_, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(m_zero.predict(X), m_drop.predict(X), rtol=1e-10, atol=1e-10)
+
+
+def test_sample_weight_shifts_fit_and_centers_by_weight() -> None:
+    """Non-uniform weights pull the fit toward upweighted observations and preserve weighted centering."""
+    rng = np.random.default_rng(51)
+    n = 200
+    X = rng.uniform(-2.0, 2.0, size=(n, 2))
+    # First half has higher mean response than second half
+    y = np.where(np.arange(n) < n // 2, 10.0 * np.exp(0.5 * X[:, 0]), 1.0 * np.exp(-0.5 * X[:, 0]))
+
+    w_high = np.where(np.arange(n) < n // 2, 20.0, 1.0)
+    w_low = np.where(np.arange(n) < n // 2, 1.0, 20.0)
+
+    m_high = TrendFilterRegressor(k=1, lam=0.05).fit(X, y, sample_weight=w_high)
+    m_low = TrendFilterRegressor(k=1, lam=0.05).fit(X, y, sample_weight=w_low)
+
+    assert m_high.intercept_ > m_low.intercept_ + 1.0
+    for eff, comp in zip(m_high.marginal_effects(), m_high.components_, strict=True):
+        np.testing.assert_allclose(np.average(eff.component, weights=comp.var_data.unique_weights), 0.0, atol=1e-10)
+
+
+def test_sample_weight_compute_lam_max_cv_and_pipeline() -> None:
+    """Weights propagate through compute_lam_max, TrendFilterRegressorCV, and sklearn Pipelines."""
+    rng = np.random.default_rng(52)
+    X, y, _ = make_gamma_data(n=180, seed=52)
+    w = rng.uniform(0.1, 5.0, size=len(y))
+
+    loss = GammaLogLink()
+    var_data = [VariableData.from_vals(X[:, j], w=w) for j in range(X.shape[1])]
+    lam_max = compute_lam_max(var_data, y, loss)
+    null_model = TrendFilterRegressor(k=1, lam=lam_max).fit(X, y, sample_weight=w)
+    np.testing.assert_allclose(null_model.predict_components(X), 0.0, atol=1e-10)
+    np.testing.assert_allclose(null_model.intercept_, np.log(np.average(y, weights=w)), rtol=1e-5)
+
+    # Constant weight scaling invariance on TrendFilterRegressorCV
+    kf = KFold(n_splits=3, shuffle=True, random_state=0)
+    cv_base = TrendFilterRegressorCV(k=1, lams=[0.5, 0.05], cv=kf, max_iter=30).fit(X, y)
+    cv_scaled = TrendFilterRegressorCV(k=1, lams=[0.5, 0.05], cv=kf, max_iter=30).fit(X, y, sample_weight=3.5)
+    np.testing.assert_allclose(cv_scaled.cv_scores_, cv_base.cv_scores_, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(cv_scaled.predict(X), cv_base.predict(X), rtol=1e-6, atol=1e-6)
+
+    # Non-uniform weights with string scorer and Pipeline
+    cv_weighted = TrendFilterRegressorCV(
+        k=1, lams=[0.5, 0.05], cv=kf, scoring="neg_mean_squared_error", max_iter=30
+    ).fit(X, y, sample_weight=w)
+    assert np.all(np.isfinite(cv_weighted.predict(X)))
+
+    pipe = make_pipeline(StandardScaler(), TrendFilterRegressor(k=1, lam=0.05, max_iter=30))
+    pipe.fit(X, y, trendfilterregressor__sample_weight=w)
+    assert np.all(np.isfinite(pipe.predict(X)))
+
+
+def test_sample_weight_validation_errors() -> None:
+    """Invalid sample_weight inputs raise clear ValueError exceptions."""
+    X, y, _ = make_gamma_data(n=60, seed=53)
+
+    # Negative weights
+    w_neg = np.ones(len(y))
+    w_neg[0] = -1.0
+    with pytest.raises(ValueError, match="Negative values"):
+        TrendFilterRegressor().fit(X, y, sample_weight=w_neg)
+
+    # All-zero weights
+    with pytest.raises(ValueError, match="strictly positive sum"):
+        TrendFilterRegressor().fit(X, y, sample_weight=np.zeros(len(y)))
+
+    # Non-finite weights (array and scalar)
+    w_nan = np.ones(len(y))
+    w_nan[0] = np.nan
+    with pytest.raises(ValueError):
+        TrendFilterRegressor().fit(X, y, sample_weight=w_nan)
+    with pytest.raises(ValueError, match="finite"):
+        TrendFilterRegressor().fit(X, y, sample_weight=np.inf)
+
+    # Shape mismatches
+    with pytest.raises(ValueError):
+        TrendFilterRegressor().fit(X, y, sample_weight=np.ones(len(y) + 1))
+    with pytest.raises(ValueError):
+        TrendFilterRegressor().fit(X, y, sample_weight=np.ones((len(y), 2)))
+
+    # Too few positively weighted samples
+    w_few = np.zeros(len(y))
+    w_few[:2] = 1.0
+    with pytest.raises(ValueError, match="samples with positive weight"):
+        TrendFilterRegressor(k=1).fit(X, y, sample_weight=w_few)
+
+    # CV fold with zero validation weight
+    w_zero_fold = np.ones(len(y))
+    w_zero_fold[:20] = 0.0
+    with pytest.raises(ValueError, match="zero total validation weight"):
+        TrendFilterRegressorCV(k=1, lams=[0.1], cv=3).fit(X, y, sample_weight=w_zero_fold)
