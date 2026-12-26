@@ -60,6 +60,32 @@ class CVLossCurve:
     lam_selected: float
 
 
+@dataclass(frozen=True)
+class MarginalEffect:
+    """Data for plotting the marginal fitted relationship for a single input variable.
+
+    Evaluated at the sorted unique training values observed for the feature.
+
+    Attributes
+    ----------
+    x : npt.NDArray[np.float64]
+        Sorted unique observed values of the feature, shape ``(n_unique,)``
+    component : npt.NDArray[np.float64]
+        Fitted additive component on the link scale (centered over the training data),
+        shape ``(n_unique,)``
+    response : npt.NDArray[np.float64]
+        Marginal predicted mean response ``loss_.mu(intercept_ + component)`` on the output scale,
+        holding all other components at their zero mean, shape ``(n_unique,)``
+    feature_name : str | None
+        Name of the feature if fitted with feature names, otherwise ``None``
+    """
+
+    x: npt.NDArray[np.float64]
+    component: npt.NDArray[np.float64]
+    response: npt.NDArray[np.float64]
+    feature_name: str | None = None
+
+
 def _build_var_data(
     X: npt.NDArray, k: int, feature_names: npt.NDArray[np.str_] | None = None, context: str = ""
 ) -> list[VariableData]:
@@ -202,6 +228,32 @@ class _BaseTrendFilterRegressor(RegressorMixin, BaseEstimator):
             knot_idxs = np.flatnonzero(np.abs(diffs) > tol) + component.k
             knots.append(np.asarray(unique_vals[knot_idxs], dtype=np.float64))
         return knots
+
+    def marginal_effects(self) -> list[MarginalEffect]:
+        """Return data for plotting the marginal fitted relationship for each variable.
+
+        Evaluates each fitted component at the sorted unique training values observed for that
+        variable, returning both the centered link-scale component and the marginal mean response
+        obtained by adding the intercept and applying the inverse link while holding all other
+        components at their zero mean.
+
+        Returns
+        -------
+        list[MarginalEffect]
+            List of length ``n_features_in_`` in column order, each holding ``x``, ``component``,
+            ``response``, and ``feature_name``.
+        """
+        check_is_fitted(self)
+        feature_names = getattr(self, "feature_names_in_", None)
+
+        effects: list[MarginalEffect] = []
+        for j, component in enumerate(self.components_):
+            x = np.asarray(component.var_data.unique_vals, dtype=np.float64).copy()
+            comp_vals = np.asarray(component.fitted_vals[component.var_data.unique_idxs], dtype=np.float64).copy()
+            response = np.asarray(self.loss_.mu(self.intercept_ + comp_vals), dtype=np.float64)
+            feature_name = str(feature_names[j]) if feature_names is not None else None
+            effects.append(MarginalEffect(x=x, component=comp_vals, response=response, feature_name=feature_name))
+        return effects
 
 
 class TrendFilterRegressor(_BaseTrendFilterRegressor):
@@ -645,3 +697,12 @@ class TrendFilterRegressorCV(_BaseTrendFilterRegressor):
 
 
 __all__ = ["CVLossCurve", "LOSSES", "LossName", "SelectionRule", "TrendFilterRegressor", "TrendFilterRegressorCV"]
+__all__ = [
+    "CVLossCurve",
+    "LOSSES",
+    "LossName",
+    "MarginalEffect",
+    "SelectionRule",
+    "TrendFilterRegressor",
+    "TrendFilterRegressorCV",
+]

@@ -9,7 +9,14 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
-from trendfilterpy import FittedData, GammaLogLink, TrendFilterRegressor, TrendFilterRegressorCV, VariableData
+from trendfilterpy import (
+    FittedData,
+    GammaLogLink,
+    MarginalEffect,
+    TrendFilterRegressor,
+    TrendFilterRegressorCV,
+    VariableData,
+)
 from trendfilterpy.solvers import ADMMWorkspace, admm, compute_lam_max, gsam, gsam_path
 
 
@@ -376,3 +383,59 @@ def test_get_knots_exact_locations_and_cv_inheritance() -> None:
     model_k0.n_features_in_ = 1
     knots_k0 = model_k0.get_knots(tol=1e-12)
     np.testing.assert_allclose(knots_k0[0], [1.0])
+
+
+def test_marginal_effects_validation_and_values() -> None:
+    """marginal_effects returns unique x, link-scale components, responses, and names."""
+    for est in (TrendFilterRegressor(), TrendFilterRegressorCV()):
+        with pytest.raises(NotFittedError):
+            est.marginal_effects()
+
+    # Include repeated x values in unsorted order to verify deduplication and sorting
+    rng = np.random.default_rng(30)
+    grid0 = np.linspace(-2.0, 2.0, 25)
+    grid1 = np.linspace(-1.5, 1.5, 20)
+    X = np.column_stack([rng.choice(grid0, size=200), rng.choice(grid1, size=200), rng.uniform(-1, 1, size=200)])
+    mu = np.exp(0.4 + np.abs(X[:, 0]) + 0.5 * np.sin(2 * X[:, 1]))
+    y = rng.gamma(shape=20.0, scale=mu / 20.0)
+
+    model = TrendFilterRegressor(k=1, lam=0.02).fit(X, y)
+
+    effects = model.marginal_effects()
+    assert len(effects) == X.shape[1]
+
+    for j, (eff, comp) in enumerate(zip(effects, model.components_, strict=True)):
+        assert isinstance(eff, MarginalEffect)
+        assert eff.feature_name is None
+        np.testing.assert_allclose(eff.x, np.unique(X[:, j]))
+        assert np.all(np.diff(eff.x) > 0)
+        assert eff.component.shape == eff.x.shape
+        assert eff.response.shape == eff.x.shape
+        np.testing.assert_allclose(eff.component, comp.predict(eff.x), atol=1e-8)
+        np.testing.assert_allclose(eff.response, np.exp(model.intercept_ + eff.component))
+        # Training-weighted mean of each centered component is zero
+        np.testing.assert_allclose(np.average(eff.component, weights=comp.var_data.counts), 0.0, atol=1e-10)
+
+    # Mutating returned arrays must not alter internal estimator state
+    orig_x0 = model.components_[0].var_data.unique_vals[0]
+    effects[0].x[0] = -999.0
+    assert model.components_[0].var_data.unique_vals[0] == orig_x0
+
+
+def test_marginal_effects_feature_names_and_cv() -> None:
+    """marginal_effects carries DataFrame feature names and works on TrendFilterRegressorCV."""
+    import pandas as pd
+
+    X, y, _ = make_gamma_data(n=180, seed=31)
+    df = pd.DataFrame(X, columns=pd.Index(["alpha", "beta", "noise"]))
+    cv_model = TrendFilterRegressorCV(k=1, lams=[10.0, 0.05], cv=3, max_iter=30).fit(df, y)
+
+    effects = cv_model.marginal_effects()
+    assert [eff.feature_name for eff in effects] == ["alpha", "beta", "noise"]
+    for eff in effects:
+        np.testing.assert_allclose(eff.response, np.exp(cv_model.intercept_ + eff.component))
+
+    # For a single-feature model, marginal response equals predict evaluated on unique x
+    single = TrendFilterRegressor(k=1, lam=0.05).fit(X[:, :1], y)
+    (eff0,) = single.marginal_effects()
+    np.testing.assert_allclose(eff0.response, single.predict(eff0.x[:, None]), atol=1e-8)
