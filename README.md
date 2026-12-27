@@ -27,6 +27,21 @@ $$
 
 The penalty is the absolute value of the difference of *consecutive* fitted values. This is what allows the model to adapatively choose the knot points: consecutive fitted values only change value if the reduction in loss warrants it. The approximation you end up with is piecewise constant in this case, but this penalty generalizes to higher orders.
 
+### Smoothness and Group Sparsity Penalties
+
+In the multivariate generalized additive setting, `TrendFilterPy` follows the Generalized Sparse Additive Models (GSAM) formulation of Haris, Simon, & Shojaie (2019), combining a **smoothness penalty** and a **group sparsity penalty** under a single regularization parameter $\lambda$:
+
+$$
+\operatorname*{arg\,min}_{\beta_0,\, f_1, \ldots, f_p} \; -\frac{1}{W}\sum_{i=1}^{n} w_i \ell\!\left(y_i,\, \beta_0 + \sum_{j=1}^{p} f_j(x_{ij})\right) + \lambda^2 \sum_{j=1}^{p} \lVert D^{(x_j, k+1)} f_j \rVert_1 + \lambda \sum_{j=1}^{p} \lVert f_j \rVert_n
+$$
+
+subject to the weighted centering constraint $\sum_{i=1}^{n} w_i f_j(x_{ij}) = 0$ for each feature $j$, where $W = \sum_{i=1}^{n} w_i$ and $\lVert f_j \rVert_n = \sqrt{\frac{1}{W}\sum_{i=1}^{n} w_i f_j(x_{ij})^2}$ is the empirical $L_2$ norm of component $j$.
+
+- **Smoothness penalty ($\lambda^2 \lVert D^{(x_j, k+1)} f_j \rVert_1$)**: Controls the shape of each component by penalizing its $(k+1)$-th order discrete differences, driving most differences to zero so that $f_j$ is a piecewise degree-$k$ polynomial with adaptively selected knots, as outlined above in the univariate case.
+- **Group sparsity penalty ($\lambda \lVert f_j \rVert_n$)**: Acts as a group lasso over each component function $f_j$. Because it penalizes the unsquared empirical $L_2$ norm, it shrinks entire uninformative components to zero for sufficiently large $\lambda$, providing automatic variable selection.
+
+Coupling the two penalties as $\lambda^2$ and $\lambda$ keeps tuning to a single hyperparameter (`lam`). As `lam` increases, components first lose knots and become smoother, then shrink in amplitude, and eventually become identically zero.
+
 ## Usage
 
 The main estimators are fully `sklearn` compatible and available through `TrendFilterRegressor` and `TrendFilterRegressorCV`. There variety of prediction functions: `predict` which predicts the mean response on the outcome scale, `predict_linear` which predicts on the link scale, and `predict_components` which provides the predicted value of each component separately. There are two other useful class methods: `get_knots` which provides the values for each variable that were selected as knot points, and `marginal_effects` which returns the full marginal relationship fitted by the model for each input variable.
