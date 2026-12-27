@@ -421,4 +421,4 @@ class FittedData:
 
         # Eq (13): the dot product of thecoefficients with the basis matrix whose columns are the h_l
         H = evaluate_falling_factorial(x, self.var_data.unique_vals, self.k, l)
-        return H @ self.alphas[l - 1]
+        return np.dot(H, self.alphas[l - 1])

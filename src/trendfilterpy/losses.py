@@ -161,7 +161,8 @@ class PoissonLogLink(LossFunction):
 
     def neg_loglik(self, y: npt.NDArray, theta: npt.NDArray, sample_weight: npt.NDArray | None = None) -> float:
         """Compute the (weighted) mean Poisson negative log-likelihood ``mean(exp(theta) - y * theta)``."""
-        losses = np.exp(theta) - y * theta
+        with np.errstate(over="ignore"):
+            losses = np.exp(theta) - y * theta
         return _weighted_mean(losses, sample_weight)
 
     def grad(self, y: npt.NDArray, theta: npt.NDArray) -> npt.NDArray:
@@ -233,7 +234,8 @@ class GammaLogLink(LossFunction):
 
     def neg_loglik(self, y: npt.NDArray, theta: npt.NDArray, sample_weight: npt.NDArray | None = None) -> float:
         """Compute the (weighted) mean Gamma negative log-likelihood ``nu * mean(theta + y * exp(-theta))``."""
-        losses = theta + y * np.exp(-theta)
+        with np.errstate(over="ignore"):
+            losses = theta + y * np.exp(-theta)
         return self.nu * _weighted_mean(losses, sample_weight)
 
     def grad(self, y: npt.NDArray, theta: npt.NDArray) -> npt.NDArray:
@@ -320,9 +322,10 @@ class TweedieLogLink(LossFunction):
         y_arr = np.asarray(y, dtype=np.float64)
         term1 = np.zeros_like(theta_arr)
         pos = y_arr > 0
-        if np.any(pos):
-            term1[pos] = y_arr[pos] * np.exp((1.0 - self.power) * theta_arr[pos]) / (self.power - 1.0)
-        losses = term1 + np.exp((2.0 - self.power) * theta_arr) / (2.0 - self.power)
+        with np.errstate(over="ignore"):
+            if np.any(pos):
+                term1[pos] = y_arr[pos] * np.exp((1.0 - self.power) * theta_arr[pos]) / (self.power - 1.0)
+            losses = term1 + np.exp((2.0 - self.power) * theta_arr) / (2.0 - self.power)
         return _weighted_mean(losses, sample_weight)
 
     def grad(self, y: npt.NDArray, theta: npt.NDArray) -> npt.NDArray:

@@ -503,21 +503,23 @@ def _gsam_solve(
                 F_new[:, j] = scale * f_inter
 
             theta_new = beta_new + F_new.sum(axis=1)
-            g_new = loss.neg_loglik(y, theta_new, sample_weight=w)
+            with np.errstate(over="ignore", invalid="ignore"):
+                g_new = loss.neg_loglik(y, theta_new, sample_weight=w)
             dtheta = theta_new - theta
 
             # Evaluate line search
             # Surrogate based on equations (9) and (10), this checks if the current step size satisfies
             # the majorizing inequality
             dF = F_new - F
-            param_diff_sq = (beta_new - beta) ** 2 + float(np.sum(w_norm @ (dF**2)))
+            dF_sq_w = np.dot(w_norm, dF**2)
+            param_diff_sq = (beta_new - beta) ** 2 + float(np.sum(dF_sq_w))
             surrogate = g_curr + float(np.dot(w_norm, r * dtheta)) + (1.0 / (2 * t)) * param_diff_sq
-            if g_new <= surrogate + 1e-12 or t < 1e-10:
+            if (np.isfinite(g_new) and g_new <= surrogate + 1e-12) or t < 1e-10:
                 break
             t *= 0.5
 
         admm_states = trial_states
-        change = float(np.sqrt(np.mean(w_norm @ (dF**2)) + (beta_new - beta) ** 2))
+        change = float(np.sqrt(np.mean(dF_sq_w) + (beta_new - beta) ** 2))
         F, beta = F_new, beta_new
         if change < tol:
             n_iter, converged = i + 1, True
