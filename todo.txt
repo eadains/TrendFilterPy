@@ -1,6 +1,4 @@
-- Add tests for all functions in structs and solvers
 - Performance profiling and benchmarking
-- Check conditioning of difference matrix in presence of closely spaced X values
 
 - Example blog post
     - Can we illustrate a case where our method determines the right marginal relationships but SHAP values from a tree are misleading?
