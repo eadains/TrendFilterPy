@@ -8,22 +8,28 @@ This class of methods allow you to fit generalized additive models where each co
 
 Univariate trend filtering has a variety of nice theoretical advantages outlined in (Tibshirani, 2014). Each component function in the additive case has a univariate trend filter fit. This framework also allows for a full selection of outcome distributions just like in a GLM setting.
 
-Mathematically, and in the univariate case ($k=0$), the general idea is to minimize a loss function subject to a penalty. Take unique input values $x$ such that $x_1 < x_2 < \ldots < x_n$ For a given order $k \ge 0$ we have:
-$$
-\operatorname*{arg\,min}_{\beta \in {\mathbb{R}^n}} \frac{1}{2} \lVert x - \beta \rVert_2^2 + \lambda \lVert D^{k+1} \beta \rVert_1
-$$
+Mathematically, and in the univariate case ($k=0$), the general idea is to minimize a loss function subject to a penalty. Take unique input values $x$ such that $`x_1 < x_2 < \ldots < x_n`$ For a given order $k \ge 0$ we have:
+
+```math
+\underset{\beta \in \mathbb{R}^n}{\arg\min} \; \frac{1}{2} \lVert x - \beta \rVert_2^2 + \lambda \lVert D^{k+1} \beta \rVert_1
+```
 
 Where:
-$$
-D^{1} = \begin{bmatrix} -1 & 1 & 0 & \ldots & 0 \\ 0 & -1 & 1 & \ldots & 0 \\
+
+```math
+D^{1} = \begin{bmatrix}
+-1 & 1 & 0 & \ldots & 0 \\
+0 & -1 & 1 & \ldots & 0 \\
 \vdots \\
-0 & 0 & 0 & -1 & 1\end{bmatrix} \in \mathbb{R}^{(n-1) \times n}
-$$
+0 & 0 & 0 & -1 & 1
+\end{bmatrix} \in \mathbb{R}^{(n-1) \times n}
+```
 
 We fit a vector $\beta$ where each entry corresponds to a value of $x$. These are our fitted values. The essential part is the way the penalty works. We can see from the $D$ multiplication above that:
-$$
+
+```math
 \lVert D^{k+1} \beta \rVert_1 = \sum_{i=1}^{n-1} \lvert \beta_{i+1} - \beta_i \rvert
-$$
+```
 
 The penalty is the absolute value of the difference of *consecutive* fitted values. This is what allows the model to adapatively choose the knot points: consecutive fitted values only change value if the reduction in loss warrants it. The approximation you end up with is piecewise constant in this case, but this penalty generalizes to higher orders.
 
@@ -31,14 +37,14 @@ The penalty is the absolute value of the difference of *consecutive* fitted valu
 
 In the multivariate generalized additive setting, `TrendFilterPy` follows the Generalized Sparse Additive Models (GSAM) formulation of Haris, Simon, & Shojaie (2019), combining a **smoothness penalty** and a **group sparsity penalty** under a single regularization parameter $\lambda$:
 
-$$
-\operatorname*{arg\,min}_{\beta_0,\, f_1, \ldots, f_p} \; -\frac{1}{W}\sum_{i=1}^{n} w_i \ell\!\left(y_i,\, \beta_0 + \sum_{j=1}^{p} f_j(x_{ij})\right) + \lambda^2 \sum_{j=1}^{p} \lVert D^{(x_j, k+1)} f_j \rVert_1 + \lambda \sum_{j=1}^{p} \lVert f_j \rVert_n
-$$
+```math
+\underset{\beta_0,\, f_1, \ldots, f_p}{\arg\min} \; -\frac{1}{W}\sum_{i=1}^{n} w_i \ell\!\left(y_i,\, \beta_0 + \sum_{j=1}^{p} f_j(x_{ij})\right) + \lambda^2 \sum_{j=1}^{p} \lVert D^{(x_j, k+1)} f_j \rVert_1 + \lambda \sum_{j=1}^{p} \lVert f_j \rVert_n
+```
 
-subject to the weighted centering constraint $\sum_{i=1}^{n} w_i f_j(x_{ij}) = 0$ for each feature $j$, where $W = \sum_{i=1}^{n} w_i$ and $\lVert f_j \rVert_n = \sqrt{\frac{1}{W}\sum_{i=1}^{n} w_i f_j(x_{ij})^2}$ is the empirical $L_2$ norm of component $j$.
+subject to the weighted centering constraint $`\sum_{i=1}^{n} w_i f_j(x_{ij}) = 0`$ for each feature $j$, where $`W = \sum_{i=1}^{n} w_i`$ and $`\lVert f_j \rVert_n = \sqrt{\frac{1}{W}\sum_{i=1}^{n} w_i f_j(x_{ij})^2}`$ is the empirical $`L_2`$ norm of component $j$.
 
-- **Smoothness penalty ($\lambda^2 \lVert D^{(x_j, k+1)} f_j \rVert_1$)**: Controls the shape of each component by penalizing its $(k+1)$-th order discrete differences, driving most differences to zero so that $f_j$ is a piecewise degree-$k$ polynomial with adaptively selected knots, as outlined above in the univariate case.
-- **Group sparsity penalty ($\lambda \lVert f_j \rVert_n$)**: Acts as a group lasso over each component function $f_j$. Because it penalizes the unsquared empirical $L_2$ norm, it shrinks entire uninformative components to zero for sufficiently large $\lambda$, providing automatic variable selection.
+- **Smoothness penalty ($`\lambda^2 \lVert D^{(x_j, k+1)} f_j \rVert_1`$)**: Controls the shape of each component by penalizing its $(k+1)$-th order discrete differences, driving most differences to zero so that $`f_j`$ is a piecewise degree-$k$ polynomial with adaptively selected knots, as outlined above in the univariate case.
+- **Group sparsity penalty ($`\lambda \lVert f_j \rVert_n`$)**: Acts as a group lasso over each component function $`f_j`$. Because it penalizes the unsquared empirical $`L_2`$ norm, it shrinks entire uninformative components to zero for sufficiently large $\lambda$, providing automatic variable selection.
 
 Coupling the two penalties as $\lambda^2$ and $\lambda$ keeps tuning to a single hyperparameter (`lam`). As `lam` increases, components first lose knots and become smoother, then shrink in amplitude, and eventually become identically zero.
 
@@ -52,17 +58,17 @@ Commonly used exponential family distributions with varying link functions are a
 
 Unordered categorical features are supported natively via `categorical_features`, which accepts a sequence of integer column indices. Categorical columns can contain strings, integers, or DataFrame categorical types, and are fit with centered per-category effects under the group sparsity penalty (with no smoothness/difference penalty), so uninformative categorical features are shrunk to zero as a group. **Note that this does mean that effect sizes for categorical variables have no regularization at this time, so categories with small sample sizes may behave badly**. Unseen categories at prediction time default to `0.0` (`unknown_categories="zero"`), or can raise an error with `unknown_categories="error"`.
 
-If you can afford to use piecewise constant functions, the fitting process is much faster for them than for $k\gt0$.
+If you can afford to use piecewise constant functions, the fitting process is much faster for them than for $`k > 0`$.
 
 Simple examples on some real and synthetic datasets are available at `/examples`
 
 ## Known Issues
 
-For unevenly spaced inputs, which occur in most real-world datasets, the $k$-th order difference matrix $D^{(k+1)}$ divides by spans of adjacent sorted input values $(x_{i+j} - x_i)$ whenever $k \ge 1$. When distinct observations are very close together relative to the average spacing $h = (x_{\max} - x_{\min}) / (n - 1)$, entries of $D^{(k+1)}$ grow rapidly and the ADMM linear system $M = W + \rho \tilde{D}^T \tilde{D}$ becomes ill-conditioned. Once the condition number of $M$ exceeds $\sim 10^{15}\text{--}10^{16}$ (the float64 precision limit), the solver can lose accuracy or fail to converge.
+For unevenly spaced inputs, which occur in most real-world datasets, the $k$-th order difference matrix $D^{(k+1)}$ divides by spans of adjacent sorted input values $`(x_{i+j} - x_i)`$ whenever $k \ge 1$. When distinct observations are very close together relative to the average spacing $`h = (x_{\max} - x_{\min}) / (n - 1)`$, entries of $D^{(k+1)}$ grow rapidly and the ADMM linear system $`M = W + \rho \tilde{D}^T \tilde{D}`$ becomes ill-conditioned. Once the condition number of $M$ exceeds $\sim 10^{15}\text{--}10^{16}$ (the float64 precision limit), the solver can lose accuracy or fail to converge.
 
 Because the difference matrices are defined recursively, this issue becomes worse with higher $k$. **Note that this issue does not exist for the piecewise constant case ($k=0$) because its difference matrix is always constant regardless of input spacing.**
 
-The table below summarizes the empirical onset of material inaccuracy ($> 1\%$ error relative to $\text{std}(y)$ at $n = 100$) and recommended minimum relative spacing $\delta / h$, where $\delta = \min_i (x_{i+1} - x_i)$:
+The table below summarizes the empirical onset of material inaccuracy ($`> 1\%`$ error relative to $\text{std}(y)$ at $n = 100$) and recommended minimum relative spacing $\delta / h$, where $`\delta = \min_i (x_{i+1} - x_i)`$:
 
 | Order `k` | Single close pair onset ($\delta / h$) | Local cluster of $k + 1$ points onset ($\delta / h$) | Recommended minimum $\delta / h$ |
 | :---: | :---: | :---: | :---: |
