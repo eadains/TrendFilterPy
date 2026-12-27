@@ -1,10 +1,63 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import factorial
-from typing import Self
+from typing import Literal, Self
 
 import numpy as np
 import numpy.typing as npt
 import scipy.sparse as sp
+
+UnknownCategoryPolicy = Literal["zero", "error"]
+
+
+def _is_missing_value(val: object) -> bool:
+    """Return True if ``val`` represents a missing value (``None``, ``NaN``, or ``pd.NA``)."""
+    if val is None:
+        return True
+    if isinstance(val, (float, np.floating)):
+        return bool(np.isnan(val))
+    # Handle pandas.NA / polars null-like sentinels without importing pandas or polars
+    return type(val).__name__ == "NAType"
+
+
+def _to_python_key(val: object) -> object:
+    """Convert NumPy scalar keys to plain Python objects for fast dictionary lookup."""
+    return val.item() if isinstance(val, np.generic) else val
+
+
+def _extract_unique_categorical(x_arr: npt.NDArray) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray]:
+    """Extract unique category values, first indices, inverse indices, and counts."""
+    try:
+        unique_vals, unique_idxs, inv_idxs, counts = np.unique(
+            x_arr, return_index=True, return_inverse=True, return_counts=True
+        )
+        return unique_vals, unique_idxs, inv_idxs, counts
+    except TypeError:
+        # Mixed-type object arrays cannot be sorted by np.unique; preserve first-seen order
+        seen: dict[object, int] = {}
+        unique_list: list[object] = []
+        unique_idxs_list: list[int] = []
+        counts_list: list[int] = []
+        inv_idxs = np.empty(len(x_arr), dtype=np.intp)
+        for idx, raw_val in enumerate(x_arr):
+            key = _to_python_key(raw_val)
+            code = seen.get(key)
+            if code is None:
+                code = len(unique_list)
+                seen[key] = code
+                unique_list.append(key)
+                unique_idxs_list.append(idx)
+                counts_list.append(1)
+            else:
+                counts_list[code] += 1
+            inv_idxs[idx] = code
+        unique_vals = np.empty(len(unique_list), dtype=object)
+        unique_vals[:] = unique_list
+        return (
+            unique_vals,
+            np.asarray(unique_idxs_list, dtype=np.intp),
+            inv_idxs,
+            np.asarray(counts_list, dtype=np.intp),
+        )
 
 
 @dataclass
@@ -31,6 +84,9 @@ class VariableData:
     unique_weights : npt.NDArray
         Array containing the summed observation weight for each unique value in x.
         Has length equal to unique_vals.
+    is_categorical : bool, default=False
+        Whether this variable represents an unordered categorical feature rather than a
+        continuous numeric feature.
     """
 
     x: npt.NDArray
@@ -40,6 +96,7 @@ class VariableData:
     counts: npt.NDArray
     inv_idxs: npt.NDArray
     unique_weights: npt.NDArray
+    is_categorical: bool = False
 
     def __post_init__(self) -> None:
         """Validate dimensionality and weight invariants."""
@@ -53,7 +110,7 @@ class VariableData:
             raise ValueError("Every unique value in x must have strictly positive total weight.")
 
     @classmethod
-    def from_vals(cls, x: npt.NDArray, w: npt.NDArray | None = None) -> Self:
+    def from_vals(cls, x: npt.NDArray, w: npt.NDArray | None = None, is_categorical: bool = False) -> Self:
         """Construct class instance from array of input values and weights.
 
         Parameters
@@ -62,21 +119,39 @@ class VariableData:
             1-dimensional input array
         w : npt.NDArray | None
             Optional 1-dimensional non-negative weight array with shape matching x
+        is_categorical : bool, default=False
+            If ``True``, treat ``x`` as an unordered categorical variable preserving category
+            labels instead of coercing to ``float64``.
 
         Returns
         -------
         VariableData
             Instantiated VariableData object
         """
-        x_arr = np.asarray(x, dtype=np.float64)
-        if x_arr.ndim != 1:
-            raise ValueError(f"x must be 1-dimensional, got shape {x_arr.shape}.")
+        if is_categorical:
+            x_arr = np.asarray(x)
+            if x_arr.ndim != 1:
+                raise ValueError(f"x must be 1-dimensional, got shape {x_arr.shape}.")
+            if np.issubdtype(x_arr.dtype, np.floating):
+                if np.any(np.isnan(x_arr)):
+                    raise ValueError("Categorical feature values must not contain missing (NaN) values.")
+            elif x_arr.dtype == object and any(_is_missing_value(v) for v in x_arr):
+                raise ValueError("Categorical feature values must not contain missing (None/NaN) values.")
+        else:
+            x_arr = np.asarray(x, dtype=np.float64)
+            if x_arr.ndim != 1:
+                raise ValueError(f"x must be 1-dimensional, got shape {x_arr.shape}.")
+
         w_arr = np.ones(len(x_arr), dtype=np.float64) if w is None else np.asarray(w, dtype=np.float64)
         if w_arr.shape != x_arr.shape:
             raise ValueError(f"w must match shape of x ({x_arr.shape}), got {w_arr.shape}.")
-        unique_vals, unique_idxs, inv_idxs, counts = np.unique(
-            x_arr, return_index=True, return_inverse=True, return_counts=True
-        )
+
+        if is_categorical:
+            unique_vals, unique_idxs, inv_idxs, counts = _extract_unique_categorical(x_arr)
+        else:
+            unique_vals, unique_idxs, inv_idxs, counts = np.unique(
+                x_arr, return_index=True, return_inverse=True, return_counts=True
+            )
         unique_weights = np.bincount(inv_idxs, weights=w_arr).astype(np.float64)
 
         return cls(
@@ -87,6 +162,7 @@ class VariableData:
             counts=counts,
             inv_idxs=inv_idxs,
             unique_weights=unique_weights,
+            is_categorical=is_categorical,
         )
 
 
@@ -253,17 +329,37 @@ class FittedData:
     fitted_vals : npt.NDArray
         1-dimensional array of fitted component values with matching shape to var_data.x
     alphas : npt.NDArray
-        Falling factorial basis coefficients for the fitted component.
-        Has length equal to var_data.unique_vals
+        Falling factorial basis coefficients for numeric components, or per-category fitted
+        effects aligned with ``var_data.unique_vals`` for categorical components.
+        Has length equal to ``var_data.unique_vals``.
+    unknown_categories : {"zero", "error"}, default="zero"
+        Policy for handling unseen categories during ``predict`` when ``var_data.is_categorical``
+        is ``True``. ``"zero"`` evaluates unseen categories to ``0.0`` (the centered baseline);
+        ``"error"`` raises a ``ValueError``.
     """
 
     k: int
     var_data: VariableData
     fitted_vals: npt.NDArray
     alphas: npt.NDArray
+    unknown_categories: UnknownCategoryPolicy = "zero"
+    _category_map: dict[object, float] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        """Build category lookup table for categorical components."""
+        if self.var_data.is_categorical and not self._category_map:
+            self._category_map = {
+                _to_python_key(val): float(eff) for val, eff in zip(self.var_data.unique_vals, self.alphas, strict=True)
+            }
 
     @classmethod
-    def from_vals(cls, k: int, var_data: VariableData, fitted_vals: npt.NDArray) -> Self:
+    def from_vals(
+        cls,
+        k: int,
+        var_data: VariableData,
+        fitted_vals: npt.NDArray,
+        unknown_categories: UnknownCategoryPolicy = "zero",
+    ) -> Self:
         """Construct class instance from fitted component values, computing their basis coefficients.
 
         Parameters
@@ -274,17 +370,20 @@ class FittedData:
             Data for the input variable the component was fit against
         fitted_vals : npt.NDArray
             1-dimensional array of fitted component values with matching shape to var_data.x
+        unknown_categories : {"zero", "error"}, default="zero"
+            Policy for unseen categories at prediction time (only used for categorical components).
 
         Returns
         -------
         FittedData
             Instantiated FittedData object
         """
+        if var_data.is_categorical:
+            alphas = np.asarray(fitted_vals[var_data.unique_idxs], dtype=np.float64)
+        else:
+            alphas = compute_falling_factorial_coefficients(var_data=var_data, fitted_vals=fitted_vals, k=k)
         return cls(
-            k=k,
-            var_data=var_data,
-            fitted_vals=fitted_vals,
-            alphas=compute_falling_factorial_coefficients(var_data=var_data, fitted_vals=fitted_vals, k=k),
+            k=k, var_data=var_data, fitted_vals=fitted_vals, alphas=alphas, unknown_categories=unknown_categories
         )
 
     def predict(self, x: npt.NDArray) -> npt.NDArray:
@@ -302,6 +401,20 @@ class FittedData:
         npt.NDArray
             Array of predictions with matching shape to x
         """
+        if self.var_data.is_categorical:
+            x_arr = np.atleast_1d(np.asarray(x))
+            if self.unknown_categories == "zero":
+                return np.fromiter(
+                    (self._category_map.get(_to_python_key(v), 0.0) for v in x_arr), dtype=np.float64, count=len(x_arr)
+                )
+            preds = np.empty(len(x_arr), dtype=np.float64)
+            for idx, raw_val in enumerate(x_arr):
+                key = _to_python_key(raw_val)
+                if key not in self._category_map:
+                    raise ValueError(f"Found unknown category {key!r} during prediction.")
+                preds[idx] = self._category_map[key]
+            return preds
+
         # Only evaluate terms whose alpha is nonzero, this removes operations when regularization is high
         # and there are limited knot points
         l = np.flatnonzero(self.alphas) + 1  # 1-indexed to match the paper's math

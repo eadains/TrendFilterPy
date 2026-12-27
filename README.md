@@ -50,6 +50,8 @@ The main estimators are fully `sklearn` compatible and available through `TrendF
 
 Commonly used exponential family distributions with varying link functions are available in `losses`. A base class is provided there if custom losses are needed.
 
+Unordered categorical features are supported natively via `categorical_features`, which accepts a sequence of integer column indices. Categorical columns can contain strings, integers, or DataFrame categorical types, and are fit with centered per-category effects under the group sparsity penalty (with no smoothness/difference penalty), so uninformative categorical features are shrunk to zero as a group. **Note that this does mean that effect sizes for categorical variables have no regularization at this time, so categories with small sample sizes may behave badly**. Unseen categories at prediction time default to `0.0` (`unknown_categories="zero"`), or can raise an error with `unknown_categories="error"`.
+
 ## Known Issues
 
 For unevenly spaced inputs, which occur in most real-world datasets, the $k$-th order difference matrix $D^{(k+1)}$ divides by spans of adjacent sorted input values $(x_{i+j} - x_i)$ whenever $k \ge 1$. When distinct observations are very close together relative to the average spacing $h = (x_{\max} - x_{\min}) / (n - 1)$, entries of $D^{(k+1)}$ grow rapidly and the ADMM linear system $M = W + \rho \tilde{D}^T \tilde{D}$ becomes ill-conditioned. Once the condition number of $M$ exceeds $\sim 10^{15}\text{--}10^{16}$ (the float64 precision limit), the solver can lose accuracy or fail to converge.

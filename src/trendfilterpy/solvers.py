@@ -10,7 +10,7 @@ import scipy.sparse.linalg as spla
 from numba import jit
 
 from trendfilterpy.losses import LossFunction
-from trendfilterpy.structs import Dk, FittedData, VariableData
+from trendfilterpy.structs import Dk, FittedData, UnknownCategoryPolicy, VariableData
 
 # Estimated condition number above which the float64 ADMM linear solve begins losing accuracy
 ILL_CONDITIONED_THRESHOLD: float = 1e14
@@ -342,6 +342,10 @@ def _tf_smoother_with_state(
     """Run 1D trend filtering and return both fitted values and updated ADMM state."""
     # Weighted mean of observed value for each unique value of x
     z_bar = np.bincount(var_data.inv_idxs, weights=var_data.w * z) / var_data.unique_weights
+    if var_data.is_categorical:
+        # Unordered categorical features have no smoothness penalty; only the outer group-lasso
+        # penalty applies after centering.
+        return z_bar[var_data.inv_idxs], None
     if k == 0:
         # Order 0 is the fused lasso itself, so the ADMM splitting has nothing to solve for and the
         # DP gives the exact solution directly. Normalize weights and lam by mean unique weight
@@ -458,7 +462,8 @@ def _gsam_solve(
 
     if workspaces is None:
         workspaces = [
-            ADMMWorkspace.from_data(vd.unique_vals, k, vd.unique_weights) if k > 0 else None for vd in var_data
+            ADMMWorkspace.from_data(vd.unique_vals, k, vd.unique_weights) if (k > 0 and not vd.is_categorical) else None
+            for vd in var_data
         ]
 
     F = np.zeros((n, p)) if F_init is None else np.array(F_init, dtype=np.float64, copy=True)
@@ -532,6 +537,7 @@ def gsam(
     t0: float = 1.0,
     beta_init: float | None = None,
     F_init: npt.NDArray | None = None,
+    unknown_categories: UnknownCategoryPolicy = "zero",
 ) -> tuple[float, list[FittedData], int, bool]:
     r"""Run general fitting algorithm for additive trend filtering models with given likelihood.
 
@@ -583,7 +589,10 @@ def gsam(
         beta_init=beta_init,
         F_init=F_init,
     )
-    fitted_data = [FittedData.from_vals(var_data=data, fitted_vals=F[:, j], k=k) for j, data in enumerate(var_data)]
+    fitted_data = [
+        FittedData.from_vals(var_data=data, fitted_vals=F[:, j], k=k, unknown_categories=unknown_categories)
+        for j, data in enumerate(var_data)
+    ]
     return beta, fitted_data, n_iter, converged
 
 
@@ -596,6 +605,7 @@ def gsam_path(
     max_iter: int = 200,
     tol: float = 1e-6,
     t0: float = 1.0,
+    unknown_categories: UnknownCategoryPolicy = "zero",
 ) -> list[tuple[float, list[FittedData], int, bool]]:
     """Fit a sequence of GSAM models along a regularization path with warm starts.
 
@@ -633,7 +643,8 @@ def gsam_path(
     p = len(var_data)
 
     workspaces: list[ADMMWorkspace | None] = [
-        ADMMWorkspace.from_data(vd.unique_vals, k, vd.unique_weights) if k > 0 else None for vd in var_data
+        ADMMWorkspace.from_data(vd.unique_vals, k, vd.unique_weights) if (k > 0 and not vd.is_categorical) else None
+        for vd in var_data
     ]
 
     beta: float = loss.null_intercept(y, sample_weight=var_data[0].w)
@@ -659,7 +670,10 @@ def gsam_path(
             F_init=F,
             admm_states_init=admm_states,
         )
-        fitted_data = [FittedData.from_vals(var_data=data, fitted_vals=F[:, j], k=k) for j, data in enumerate(var_data)]
+        fitted_data = [
+            FittedData.from_vals(var_data=data, fitted_vals=F[:, j], k=k, unknown_categories=unknown_categories)
+            for j, data in enumerate(var_data)
+        ]
         results.append((beta, fitted_data, n_iter, converged))
 
     return results

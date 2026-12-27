@@ -16,7 +16,7 @@ from trendfilterpy.losses import (
     PoissonLogLink,
     TweedieLogLink,
 )
-from trendfilterpy.structs import FittedData, VariableData
+from trendfilterpy.structs import FittedData, UnknownCategoryPolicy, VariableData
 
 __all__ = [
     "LOSSES",
@@ -34,5 +34,6 @@ __all__ = [
     "TrendFilterRegressor",
     "TrendFilterRegressorCV",
     "TweedieLogLink",
+    "UnknownCategoryPolicy",
     "VariableData",
 ]
