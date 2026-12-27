@@ -1,0 +1,6 @@
+- Performance profiling and benchmarking
+
+- Example blog post
+    - Can we illustrate a case where our method determines the right marginal relationships but SHAP values from a tree are misleading?
+- Long term items:
+    - Implement 2d interaction terms with automatic pair selection like InterpretML

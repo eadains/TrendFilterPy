@@ -3,16 +3,13 @@ name = "trendfilterpy"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-authors = [
-    { name = "Erik Dains", email = "eadains@gmail.com" }
-]
 requires-python = ">=3.12"
+authors = [{ name = "Erik Dains", email = "eadains@gmail.com" }]
 dependencies = [
-    "clarabel>=0.9.0",
-    "cvxpy-base>=1.6.0",
-    "numpy>=2.0",
-    "scikit-learn>=1.6.0",
-    "scipy>=1.13",
+  "numba>=0.66.0",
+  "numpy>=2.0",
+  "scikit-learn>=1.6.0",
+  "scipy>=1.13",
 ]
 
 [project.scripts]
@@ -20,9 +17,19 @@ trendfilterpy = "trendfilterpy:main"
 
 [project.optional-dependencies]
 tests = [
-    "polars>=1.18.0",
-    "pytest>=8.3.4",
-    "statsmodels>=0.14.4",
+  "pandas>=2.0",
+  "polars>=1.18.0",
+  "pytest>=8.3.4",
+  "statsmodels>=0.14.4",
+]
+
+[dependency-groups]
+dev = [
+  "cvxpy>=1.10.0",
+  "ipykernel>=6.29.5",
+  "matplotlib>=3.9.0",
+  "ruff>=0.8.4",
+  "ty>=1.5.0",
 ]
 
 [build-system]
@@ -39,15 +46,8 @@ select = ["E4", "E7", "E9", "F", "D", "B", "SIM", "ANN", "I"]
 # Ignore module docstrings
 ignore = ["D100", "D104"]
 
-[tool.ruff.format]
-skip-magic-trailing-comma = true
-
-[dependency-groups]
-dev = [
-    "ipykernel>=6.29.5",
-    "matplotlib>=3.9.0",
-    "ruff>=0.8.4",
-]
-
 [tool.ruff.lint.pydocstyle]
 convention = "numpy"
+
+[tool.ruff.format]
+skip-magic-trailing-comma = true
