@@ -1,3 +1,60 @@
-# Project TODOs:
-- Handle categorical variables better: check for valid values, encode category names, etc
-- Testing weights to make sure they're working
+# TrendFilterPy
+
+This project is an implementation of the Trend Filtering method originally outlined in "Adaptive Piecewise Polynomial Esitmation via Trend Filtering" (Tibshirani, 2014) and extended to the multivariate additive case in "Additive Models with Trend Filtering" (Sadhanala & Tibshirani, 2019). This implementation builds on the academic work to resolve a number of practical issues to allow it to be used in real-world situations.
+
+## Concept
+
+This class of methods allow you to fit generalized additive models where each component function is fit using trend filtering. Trend filtering is a method similar to splines that approximates functions using piecewise polynomials of a given order. However, trend filtering uses a clever approach that penalizes the `n`th order discrete total variation of each component function. This means, practically, that you can choose the order of the fit, from piecewise constant to arbitrary polynomial orders, and the knot points are chosen adapatively as part of the fitting procedure, they don't need to be supplied.
+
+Univariate trend filtering has a variety of nice theoretical advantages outlined in (Tibshirani, 2014). Each component function in the additive case has a univariate trend filter fit. This framework also allows for a full selection of outcome distributions just like in a GLM setting.
+
+Mathematically, and in the univariate case ($k=0$), the general idea is to minimize a loss function subject to a penalty. Take unique input values $x$ such that $x_1 < x_2 < \ldots < x_n$ For a given order $k \ge 0$ we have:
+$$
+\operatorname*{arg\,min}_{\beta \in {\mathbb{R}^n}} \frac{1}{2} \lVert x - \beta \rVert_2^2 + \lambda \lVert D^{k+1} \beta \rVert_1
+$$
+
+Where:
+$$
+D^{1} = \begin{bmatrix} -1 & 1 & 0 & \ldots & 0 \\ 0 & -1 & 1 & \ldots & 0 \\
+\vdots \\
+0 & 0 & 0 & -1 & 1\end{bmatrix} \in \mathbb{R}^{(n-1) \times n}
+$$
+
+We fit a vector $\beta$ where each entry corresponds to a value of $x$. These are our fitted values. The essential part is the way the penalty works. We can see from the $D$ multiplication above that:
+$$
+\lVert D^{k+1} \beta \rVert_1 = \sum_{i=1}^{n-1} \lvert \beta_{i+1} - \beta_i \rvert
+$$
+
+The penalty is the absolute value of the difference of *consecutive* fitted values. This is what allows the model to adapatively choose the knot points: consecutive fitted values only change value if the reduction in loss warrants it. The approximation you end up with is piecewise constant in this case, but this penalty generalizes to higher orders.
+
+## Usage
+
+The main estimators are fully `sklearn` compatible and available through `TrendFilterRegressor` and `TrendFilterRegressorCV`. There variety of prediction functions: `predict` which predicts the mean response on the outcome scale, `predict_linear` which predicts on the link scale, and `predict_components` which provides the predicted value of each component separately. There are two other useful class methods: `get_knots` which provides the values for each variable that were selected as knot points, and `marginal_effects` which returns the full marginal relationship fitted by the model for each input variable.
+
+`TrendFilterRegressorCV` implements cross validation to select the regularization parameter `lam`. By default, it tries a log-spaced grid of values that ends with the value for `lam` that results in an intercept-only model. Warm starts are used to speed up the fitting process.
+
+Commonly used exponential family distributions with varying link functions are available in `losses`. A base class is provided there if custom losses are needed.
+
+## Known Issues
+
+For unevenly spaced inputs, which occur in most real-world datasets, the $k$-th order difference matrix $D^{(k+1)}$ divides by spans of adjacent sorted input values $(x_{i+j} - x_i)$ whenever $k \ge 1$. When distinct observations are very close together relative to the average spacing $h = (x_{\max} - x_{\min}) / (n - 1)$, entries of $D^{(k+1)}$ grow rapidly and the ADMM linear system $M = W + \rho \tilde{D}^T \tilde{D}$ becomes ill-conditioned. Once the condition number of $M$ exceeds $\sim 10^{15}\text{--}10^{16}$ (the float64 precision limit), the solver can lose accuracy or fail to converge.
+
+Because the difference matrices are defined recursively, this issue becomes worse with higher $k$. **Note that this issue does not exist for the piecewise constant case ($k=0$) because its difference matrix is always constant regardless of input spacing.**
+
+The table below summarizes the empirical onset of material inaccuracy ($> 1\%$ error relative to $\text{std}(y)$ at $n = 100$) and recommended minimum relative spacing $\delta / h$, where $\delta = \min_i (x_{i+1} - x_i)$:
+
+| Order `k` | Single close pair onset ($\delta / h$) | Local cluster of $k + 1$ points onset ($\delta / h$) | Recommended minimum $\delta / h$ |
+| :---: | :---: | :---: | :---: |
+| `1` | $\sim 5 \times 10^{-8}$ | $\sim 5 \times 10^{-8}$ | $\ge 10^{-5}$ |
+| `2` | $\sim 10^{-6}$ | $\sim 10^{-3}$ | $\ge 10^{-2}$ ($\ge 10^{-4}$ for isolated pairs) |
+| `3` | $\sim 3 \times 10^{-5}$ | $\sim 2 \times 10^{-2}$ | $\ge 10^{-1}$ ($\ge 10^{-3}$ for isolated pairs) |
+
+Larger sample sizes $n$, larger $\lambda$, and heavily skewed features (e.g., log-normal distributions) increase the baseline condition number and tighten these thresholds further—for $k = 3$, even unperturbed random draws from $\text{Uniform}(0, 1)$ can become ill-conditioned at $n \ge 200$.
+
+`TrendFilterPy` monitors the estimated condition number of $M$ during ADMM factorization and emits a `UserWarning` whenever it reaches $10^{14}$. If you encounter this warning, consider rounding or binning near-duplicate feature values (exact duplicates are handled cleanly via knot aggregation) or lowering `k`.
+
+## Algorithm
+
+The fitting algorithms are implemented at `solvers` based on the work referenced in (Sadhanala & Tibshirani, 2019). They have been altered slightly to account for observation weights as well as duplicated observations. 
+
+The original work depends upon sorted and *unique* `x` values for each variable. In real-world datasets you often have multiple observations with a single observed `x` value. We account for that here by fitting on only unique values of each variable with reweighting according to the original data. This also allows us to account for observations weights.
