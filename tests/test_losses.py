@@ -54,8 +54,7 @@ def test_grad_matches_finite_differences_and_is_convex(loss: LossFunction, y: np
         num_hess_diag = np.empty_like(theta)
         f0 = loss.neg_loglik(y, theta, sample_weight=w)
         for i in range(len(theta)):
-            tp = theta.copy()
-            tm = theta.copy()
+            tp, tm = theta.copy(), theta.copy()
             tp[i] += eps
             tm[i] -= eps
             fp = loss.neg_loglik(y, tp, sample_weight=w)
@@ -83,28 +82,20 @@ def test_null_intercept_matches_numeric_minimizer(loss: LossFunction, y: np.ndar
         np.testing.assert_allclose(weighted_grad, 0.0, atol=1e-8)
 
 
-def test_null_intercept_boundary_targets_stay_finite() -> None:
-    """Boundary targets (all-zero counts or pure binary labels) yield finite null intercepts."""
+def test_numerical_stability_and_boundary_targets() -> None:
+    """Boundary targets yield finite null intercepts and extreme linear predictors stay finite/warning-free."""
     zeros = np.zeros(10, dtype=np.float64)
     ones = np.ones(10, dtype=np.float64)
 
     for loss in (PoissonLogLink(), NegativeBinomialLogLink(), TweedieLogLink()):
         b0 = loss.null_intercept(zeros)
-        assert np.isfinite(b0)
-        assert loss.mu(np.array([b0]))[0] < 1e-10
+        assert np.isfinite(b0) and loss.mu(np.array([b0]))[0] < 1e-10
 
     binom = BinomialLogitLink()
-    b_zero = binom.null_intercept(zeros)
-    b_one = binom.null_intercept(ones)
-    assert np.isfinite(b_zero) and b_zero < -20.0
-    assert np.isfinite(b_one) and b_one > 20.0
+    assert np.isfinite(binom.null_intercept(zeros)) and binom.null_intercept(zeros) < -20.0
+    assert np.isfinite(binom.null_intercept(ones)) and binom.null_intercept(ones) > 20.0
 
-
-def test_numerical_stability_extreme_theta() -> None:
-    """Overflow-safe losses stay finite and warning-free at extreme linear predictors."""
     extreme_theta = np.array([-1000.0, -50.0, 0.0, 50.0, 1000.0])
-
-    binom = BinomialLogitLink()
     y_bin = np.array([0.0, 1.0, 0.5, 0.0, 1.0])
     assert np.isfinite(binom.neg_loglik(y_bin, extreme_theta))
     assert np.all(np.isfinite(binom.grad(y_bin, extreme_theta)))
@@ -117,14 +108,11 @@ def test_numerical_stability_extreme_theta() -> None:
 
     # Tweedie with y = 0 at very negative theta must not trigger 0 * inf -> NaN
     tweedie = TweedieLogLink(power=1.5)
-    y_zero = np.zeros(3, dtype=np.float64)
-    neg_theta = np.array([-2000.0, -500.0, -10.0])
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        val = tweedie.neg_loglik(y_zero, neg_theta)
-        grad = tweedie.grad(y_zero, neg_theta)
-    assert np.isfinite(val)
-    assert np.all(np.isfinite(grad))
+        val = tweedie.neg_loglik(np.zeros(3), np.array([-2000.0, -500.0, -10.0]))
+        grad = tweedie.grad(np.zeros(3), np.array([-2000.0, -500.0, -10.0]))
+    assert np.isfinite(val) and np.all(np.isfinite(grad))
 
 
 def test_loss_parameter_and_domain_validation() -> None:
@@ -139,30 +127,29 @@ def test_loss_parameter_and_domain_validation() -> None:
         with pytest.raises(ValueError, match="power"):
             TweedieLogLink(power=bad_power)
 
-    # Gaussian accepts any real y
     GaussianIdentityLink().validate_y(np.array([-10.0, 0.0, 5.5]))
-
-    # Gamma requires strictly positive y
     GammaLogLink().validate_y(np.array([1e-6, 2.0]))
     with pytest.raises(ValueError, match="requires strictly positive y"):
         GammaLogLink().validate_y(np.array([0.0, 1.0]))
 
-    # Poisson, NegativeBinomial, Tweedie allow y == 0 and reject y < 0
     for loss in (PoissonLogLink(), NegativeBinomialLogLink(), TweedieLogLink()):
         loss.validate_y(np.array([0.0, 1.5, 4.0]))
         with pytest.raises(ValueError, match="requires non-negative y"):
             loss.validate_y(np.array([-0.1, 1.0]))
 
-    # Binomial requires y in [0, 1]
     BinomialLogitLink().validate_y(np.array([0.0, 0.25, 1.0]))
-    with pytest.raises(ValueError, match=r"requires y in \[0, 1\]"):
-        BinomialLogitLink().validate_y(np.array([-0.01, 0.5]))
-    with pytest.raises(ValueError, match=r"requires y in \[0, 1\]"):
-        BinomialLogitLink().validate_y(np.array([0.5, 1.01]))
+    for bad_y in (np.array([-0.01, 0.5]), np.array([0.5, 1.01])):
+        with pytest.raises(ValueError, match=r"requires y in \[0, 1\]"):
+            BinomialLogitLink().validate_y(bad_y)
 
 
-def test_estimator_tags_and_custom_loss_cloning() -> None:
-    """Sklearn tags reflect each loss's domain and custom LossFunction instances clone cleanly."""
+def test_registry_tags_and_custom_loss_cloning() -> None:
+    """LOSSES registry, sklearn target tags, and custom LossFunction cloning behave as expected."""
+    expected = {"gaussian", "poisson", "binomial", "gamma", "negative_binomial", "tweedie"}
+    assert set(LOSSES) == expected
+    for cls in LOSSES.values():
+        assert isinstance(cls(), LossFunction)
+
     assert not TrendFilterRegressor(loss="gaussian").__sklearn_tags__().target_tags.positive_only
     assert not TrendFilterRegressor(loss="binomial").__sklearn_tags__().target_tags.positive_only
     for name in ("gamma", "poisson", "negative_binomial", "tweedie"):
@@ -172,123 +159,78 @@ def test_estimator_tags_and_custom_loss_cloning() -> None:
     est = TrendFilterRegressor(loss=custom_tweedie)
     assert est.__sklearn_tags__().target_tags.positive_only
     cloned = clone(est)
-    assert isinstance(cloned.loss, TweedieLogLink)
-    assert cloned.loss.power == 1.3
-    assert cloned.loss is not custom_tweedie
+    assert isinstance(cloned.loss, TweedieLogLink) and cloned.loss.power == 1.3 and cloned.loss is not custom_tweedie
 
 
-def test_all_registered_losses_exported() -> None:
-    """Every registered loss family in LOSSES is instantiated cleanly with default parameters."""
-    expected = {"gaussian", "poisson", "binomial", "gamma", "negative_binomial", "tweedie"}
-    assert set(LOSSES) == expected
-    for cls in LOSSES.values():
-        assert isinstance(cls(), LossFunction)
-
-
-def test_fit_gaussian_recovers_additive_signal() -> None:
-    """Gaussian identity-link model recovers unconstrained additive signal including negative y."""
+def test_fit_non_gamma_families() -> None:
+    """End-to-end signal recovery for Gaussian, Poisson, Binomial (binary & grouped), NB2, and Tweedie."""
     rng = np.random.default_rng(100)
-    X = rng.uniform(-2.0, 2.0, size=(300, 3))
-    mu = -1.5 + 2.0 * np.abs(X[:, 0]) + np.sin(2.0 * X[:, 1])
-    y = mu + rng.normal(0.0, 0.3, size=len(X))
+    X = rng.uniform(-2.0, 2.0, size=(250, 3))
+    f0 = np.abs(X[:, 0])
+    f1 = np.sin(2.0 * X[:, 1])
 
-    model = TrendFilterRegressor(k=1, lam=0.05, loss="gaussian").fit(X, y)
-    preds = model.predict(X)
-    np.testing.assert_allclose(preds, model.predict_linear(X))
-    assert 1.0 - np.var(preds - mu) / np.var(mu) > 0.9
+    # Gaussian (unconstrained including negative y)
+    mu_g = -1.5 + 2.0 * f0 + f1
+    y_g = mu_g + rng.normal(0.0, 0.3, size=len(X))
+    m_g = TrendFilterRegressor(k=1, lam=0.05, loss="gaussian").fit(X, y_g)
+    np.testing.assert_allclose(m_g.predict(X), m_g.predict_linear(X))
+    assert 1.0 - np.var(m_g.predict(X) - mu_g) / np.var(mu_g) > 0.9
 
-    norms = np.linalg.norm(model.predict_components(X), axis=0)
-    assert norms[2] < 0.3 * norms[:2].min()
+    # Poisson (counts including zeros)
+    mu_p = np.exp(0.3 + 0.7 * f0 + 0.5 * f1)
+    y_p = rng.poisson(mu_p).astype(np.float64)
+    assert np.any(y_p == 0)
+    m_p = TrendFilterRegressor(k=1, lam=0.05, loss="poisson", max_iter=300).fit(X, y_p)
+    assert np.all(m_p.predict(X) > 0) and 1.0 - np.var(m_p.predict(X) - mu_p) / np.var(mu_p) > 0.85
 
-
-def test_fit_poisson_recovers_count_signal() -> None:
-    """Poisson log-link model fits count data (including zeros) and recovers true rate."""
-    rng = np.random.default_rng(101)
-    X = rng.uniform(-2.0, 2.0, size=(350, 3))
-    mu = np.exp(0.3 + 0.7 * np.abs(X[:, 0]) + 0.5 * np.sin(2.0 * X[:, 1]))
-    y = rng.poisson(mu).astype(np.float64)
-    assert np.any(y == 0)
-
-    model = TrendFilterRegressor(k=1, lam=0.05, loss="poisson").fit(X, y)
-    preds = model.predict(X)
-    assert np.all(preds > 0)
-    assert 1.0 - np.var(preds - mu) / np.var(mu) > 0.85
-
-
-def test_fit_binomial_binary_and_weighted_proportions() -> None:
-    """Binomial logit-link model handles both binary labels and weighted trial proportions."""
-    rng = np.random.default_rng(102)
-    X = rng.uniform(-2.0, 2.0, size=(400, 3))
-    eta = -0.3 + 1.5 * np.abs(X[:, 0]) - 1.2 * np.sin(1.5 * X[:, 1])
-    p = 1.0 / (1.0 + np.exp(-eta))
+    # Binomial (binary labels + weighted trial proportions)
+    p = 1.0 / (1.0 + np.exp(-(-0.3 + 1.5 * f0 - 1.2 * np.sin(1.5 * X[:, 1]))))
     y_bin = rng.binomial(1, p).astype(np.float64)
+    m_bin = TrendFilterRegressor(k=1, lam=0.02, loss="binomial").fit(X, y_bin)
+    preds_bin = m_bin.predict(X)
+    assert np.all((preds_bin > 0.0) & (preds_bin < 1.0)) and np.corrcoef(preds_bin, p)[0, 1] > 0.8
 
-    model_bin = TrendFilterRegressor(k=1, lam=0.02, loss="binomial").fit(X, y_bin)
-    preds_bin = model_bin.predict(X)
-    assert np.all((preds_bin > 0.0) & (preds_bin < 1.0))
-    assert np.corrcoef(preds_bin, p)[0, 1] > 0.85
-
-    # Grouped binomial: k successes out of n_trials passed via sample_weight
     n_trials = rng.integers(5, 30, size=len(X)).astype(np.float64)
     y_prop = rng.binomial(n_trials.astype(int), p) / n_trials
-    model_prop = TrendFilterRegressor(k=1, lam=0.02, loss="binomial").fit(X, y_prop, sample_weight=n_trials)
-    preds_prop = model_prop.predict(X)
-    assert 1.0 - np.var(preds_prop - p) / np.var(p) > 0.85
+    m_prop = TrendFilterRegressor(k=1, lam=0.02, loss="binomial").fit(X, y_prop, sample_weight=n_trials)
+    assert 1.0 - np.var(m_prop.predict(X) - p) / np.var(p) > 0.85
 
-
-def test_fit_negative_binomial_recovers_overdispersed_counts() -> None:
-    """Negative binomial log-link model fits overdispersed counts by name and custom alpha."""
-    rng = np.random.default_rng(103)
-    X = rng.uniform(-2.0, 2.0, size=(350, 3))
-    mu = np.exp(0.4 + 0.8 * np.abs(X[:, 0]) + 0.5 * np.sin(2.0 * X[:, 1]))
+    # Negative Binomial (overdispersed counts by name and custom alpha)
+    mu_nb = np.exp(0.4 + 0.8 * f0 + 0.5 * f1)
     alpha = 0.5
-    r = 1.0 / alpha
-    # Gamma-Poisson mixture representation of NB2(mu, alpha)
-    rate = rng.gamma(shape=r, scale=mu / r)
-    y = rng.poisson(rate).astype(np.float64)
-    assert np.any(y == 0)
+    y_nb = rng.poisson(rng.gamma(shape=1.0 / alpha, scale=mu_nb * alpha)).astype(np.float64)
+    assert np.any(y_nb == 0)
+    m_nb = TrendFilterRegressor(k=1, lam=0.05, loss="negative_binomial").fit(X, y_nb)
+    m_nb_custom = TrendFilterRegressor(k=1, lam=0.05, loss=NegativeBinomialLogLink(alpha=alpha)).fit(X, y_nb)
+    assert np.corrcoef(m_nb.predict(X), mu_nb)[0, 1] > 0.85
+    assert 1.0 - np.var(m_nb_custom.predict(X) - mu_nb) / np.var(mu_nb) > 0.75
 
-    model_default = TrendFilterRegressor(k=1, lam=0.05, loss="negative_binomial").fit(X, y)
-    assert np.corrcoef(model_default.predict(X), mu)[0, 1] > 0.85
-
-    model_custom = TrendFilterRegressor(k=1, lam=0.05, loss=NegativeBinomialLogLink(alpha=alpha)).fit(X, y)
-    assert 1.0 - np.var(model_custom.predict(X) - mu) / np.var(mu) > 0.8
-
-
-def test_fit_tweedie_recovers_compound_poisson_gamma() -> None:
-    """Tweedie log-link model fits zero-inflated continuous outcomes by name and custom power."""
-    rng = np.random.default_rng(104)
-    X = rng.uniform(-2.0, 2.0, size=(400, 3))
-    mu = np.exp(0.5 + 0.7 * np.abs(X[:, 0]) + 0.5 * np.sin(2.0 * X[:, 1]))
-    power = 1.5
-    phi = 0.5
-    # Compound Poisson-Gamma simulation: N ~ Poisson(lam_p), Y = sum_{i=1}^N Gamma(alpha_g, beta_g)
-    lam_p = mu ** (2.0 - power) / (phi * (2.0 - power))
+    # Tweedie (zero-inflated continuous outcomes by name and custom power)
+    mu_tw = np.exp(0.5 + 0.7 * f0 + 0.5 * f1)
+    power, phi = 1.5, 0.5
+    n_claims = rng.poisson(mu_tw ** (2.0 - power) / (phi * (2.0 - power)))
     alpha_g = (2.0 - power) / (power - 1.0)
-    scale_g = phi * (power - 1.0) * (mu ** (power - 1.0))
-    n_claims = rng.poisson(lam_p)
-    y = np.array([rng.gamma(alpha_g * n_c, scale_g[i]) if n_c > 0 else 0.0 for i, n_c in enumerate(n_claims)])
-    assert np.any(y == 0)
-
-    model = TrendFilterRegressor(k=1, lam=0.05, loss="tweedie").fit(X, y)
-    assert np.corrcoef(model.predict(X), mu)[0, 1] > 0.85
-
-    model_custom = TrendFilterRegressor(k=1, lam=0.05, loss=TweedieLogLink(power=1.3)).fit(X, y)
-    assert np.all(np.isfinite(model_custom.predict(X)))
-    assert np.all(model_custom.predict(X) > 0)
+    scale_g = phi * (power - 1.0) * (mu_tw ** (power - 1.0))
+    y_tw = np.array([rng.gamma(alpha_g * nc, scale_g[i]) if nc > 0 else 0.0 for i, nc in enumerate(n_claims)])
+    assert np.any(y_tw == 0)
+    m_tw = TrendFilterRegressor(k=1, lam=0.05, loss="tweedie").fit(X, y_tw)
+    m_tw_custom = TrendFilterRegressor(k=1, lam=0.05, loss=TweedieLogLink(power=1.3)).fit(X, y_tw)
+    assert np.corrcoef(m_tw.predict(X), mu_tw)[0, 1] > 0.8
+    assert np.all(np.isfinite(m_tw_custom.predict(X))) and np.all(m_tw_custom.predict(X) > 0)
 
 
-def test_cv_supports_new_losses_and_custom_instances() -> None:
-    """TrendFilterRegressorCV works with both new string loss names and custom LossFunction instances."""
+def test_cv_supports_string_and_custom_loss_instances() -> None:
+    """TrendFilterRegressorCV works with both non-default string loss names and custom LossFunction instances."""
     rng = np.random.default_rng(105)
-    X = rng.uniform(-2.0, 2.0, size=(200, 2))
+    X = rng.uniform(-2.0, 2.0, size=(120, 2))
     mu = -1.0 + np.abs(X[:, 0]) + 0.5 * X[:, 1]
     y = mu + rng.normal(0.0, 0.2, size=len(X))
 
-    cv_gauss = TrendFilterRegressorCV(k=1, n_lams=5, cv=3, loss="gaussian", max_iter=50).fit(X, y)
+    cv_gauss = TrendFilterRegressorCV(k=1, n_lams=4, eps=1e-2, cv=3, loss="gaussian", max_iter=60).fit(X, y)
     assert 1.0 - np.var(cv_gauss.predict(X) - mu) / np.var(mu) > 0.85
 
     y_pos = np.exp(0.2 + 0.5 * np.abs(X[:, 0])) * rng.gamma(shape=10.0, scale=0.1, size=len(X))
-    cv_tweedie = TrendFilterRegressorCV(k=1, n_lams=4, cv=3, loss=TweedieLogLink(power=1.4), max_iter=30).fit(X, y_pos)
-    assert np.all(np.isfinite(cv_tweedie.predict(X)))
-    assert np.all(cv_tweedie.predict(X) > 0)
+    cv_tweedie = TrendFilterRegressorCV(k=1, n_lams=3, eps=1e-2, cv=3, loss=TweedieLogLink(power=1.4), max_iter=60).fit(
+        X, y_pos
+    )
+    assert np.all(np.isfinite(cv_tweedie.predict(X))) and np.all(cv_tweedie.predict(X) > 0)

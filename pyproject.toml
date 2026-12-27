@@ -25,6 +25,7 @@ tests = [
 
 [dependency-groups]
 dev = [
+  "cvxpy>=1.10.0",
   "ipykernel>=6.29.5",
   "matplotlib>=3.9.0",
   "ruff>=0.8.4",
