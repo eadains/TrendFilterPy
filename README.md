@@ -85,3 +85,11 @@ Larger sample sizes $n$, larger $\lambda$, and heavily skewed features (e.g., lo
 The fitting algorithms are implemented at `solvers` based on the work referenced in (Sadhanala & Tibshirani, 2019). They have been altered slightly to account for observation weights as well as duplicated observations. 
 
 The original work depends upon sorted and *unique* `x` values for each variable. In real-world datasets you often have multiple observations with a single observed `x` value. We account for that here by fitting on only unique values of each variable with reweighting according to the original data. This also allows us to account for observations weights.
+
+## References
+
+- Haris, A., Simon, N., & Shojaie, A. (2022). Generalized Sparse Additive Models. *Journal of Machine Learning Research*, 23(70), 1–56. https://jmlr.org/papers/v23/20-108.html (arXiv preprint: [arXiv:1903.04641](https://doi.org/10.48550/arXiv.1903.04641))
+- Ramdas, A., & Tibshirani, R. J. (2016). Fast and Flexible ADMM Algorithms for Trend Filtering. *Journal of Computational and Graphical Statistics*, 25(3), 839–858. https://doi.org/10.1080/10618600.2015.1054033
+- Sadhanala, V., & Tibshirani, R. J. (2019). Additive Models with Trend Filtering. *The Annals of Statistics*, 47(6), 3032–3068. https://doi.org/10.1214/19-AOS1833
+- Tibshirani, R. J. (2014). Adaptive Piecewise Polynomial Estimation via Trend Filtering. *The Annals of Statistics*, 42(1), 285–323. https://doi.org/10.1214/13-AOS1189
+- Tibshirani, R. J. (2014). Supplement to "Adaptive Piecewise Polynomial Estimation via Trend Filtering". *The Annals of Statistics*, 42(1). https://doi.org/10.1214/13-AOS1189SUPP
